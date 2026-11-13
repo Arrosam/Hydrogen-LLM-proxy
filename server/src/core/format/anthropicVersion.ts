@@ -41,8 +41,11 @@ export function validateAnthropicBody(body: Record<string, unknown>, version: An
     const thinking = body.thinking as Record<string, unknown> | undefined;
     const output = body.output_config as Record<string, unknown> | undefined;
     const choice = body.tool_choice as Record<string, unknown> | undefined;
-    if (body.stream === true || thinking && thinking.type !== "disabled" || output?.format != null || choice?.type === "any" || choice?.type === "tool") {
-      throw new FormatConversionError("max_tokens: 0 prewarming cannot stream, enable thinking, constrain output, or force tools");
+    // Only manual thinking is incompatible (prompt-caching "Limitations"). A
+    // prewarm must reuse the follow-up's adaptive/between_tools config, because
+    // the thinking config is part of the cache key.
+    if (body.stream === true || thinking?.type === "enabled" || output?.format != null || choice?.type === "any" || choice?.type === "tool") {
+      throw new FormatConversionError("max_tokens: 0 prewarming cannot stream, use manual thinking, constrain output, or force tools");
     }
   }
 }
