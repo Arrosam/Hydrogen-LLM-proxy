@@ -3,21 +3,20 @@ import type { DB } from "../db";
 import { providers, type Provider } from "../db/schema";
 import { asMillis } from "../util/time";
 import { decryptProviderKey, encryptProviderKey } from "../security/providerKeys";
-import type { UpstreamProvider } from "../core/upstream/endpoints";
+import type { ProviderEndpointConfig, UpstreamProvider } from "../core/upstream/endpoints";
+import type { AnthropicVersion } from "../core/format/anthropicVersion";
 import type { ProviderType } from "../core/format/family";
 import type { EgressProxy } from "../core/upstream/egress/types";
 
-export interface ProviderInput {
+export interface ProviderInput extends ProviderEndpointConfig {
   name: string;
-  type: ProviderType;
-  baseUrl: string;
   /** Plaintext API key. undefined = leave unchanged (update); null/"" = clear. */
   apiKey?: string | null;
   extraHeaders?: Record<string, string> | null;
   /** Hard cap on output tokens the provider accepts (thinking budgets fit under it). */
   maxOutputTokens?: number | null;
   /** Additional wire-format endpoints (same key/headers, different family+URL). */
-  altEndpoints?: Array<{ type: ProviderType; baseUrl: string }> | null;
+  altEndpoints?: ProviderEndpointConfig[] | null;
   /** Egress proxy to route this provider's traffic through. null = direct. */
   proxyId?: number | null;
   enabled?: boolean;
@@ -29,10 +28,11 @@ export interface PublicProvider {
   name: string;
   type: ProviderType;
   baseUrl: string;
+  anthropicVersion: AnthropicVersion | null;
   hasKey: boolean;
   extraHeaders: Record<string, string> | null;
   maxOutputTokens: number | null;
-  altEndpoints: Array<{ type: ProviderType; baseUrl: string }> | null;
+  altEndpoints: ProviderEndpointConfig[] | null;
   proxyId: number | null;
   enabled: boolean;
   createdAt: number;
@@ -70,6 +70,7 @@ export class ProviderRepo {
         name: input.name,
         type: input.type,
         baseUrl: input.baseUrl,
+        anthropicVersion: input.anthropicVersion ?? null,
         ...keyCols,
         extraHeaders: input.extraHeaders ?? null,
         maxOutputTokens: input.maxOutputTokens ?? null,
@@ -86,6 +87,7 @@ export class ProviderRepo {
     if (input.name !== undefined) patch.name = input.name;
     if (input.type !== undefined) patch.type = input.type;
     if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
+    if (input.anthropicVersion !== undefined) patch.anthropicVersion = input.anthropicVersion;
     if (input.extraHeaders !== undefined) patch.extraHeaders = input.extraHeaders;
     if (input.maxOutputTokens !== undefined) patch.maxOutputTokens = input.maxOutputTokens;
     if (input.altEndpoints !== undefined) patch.altEndpoints = input.altEndpoints;
@@ -112,6 +114,7 @@ export class ProviderRepo {
       name: p.name,
       type: p.type,
       baseUrl: p.baseUrl,
+      anthropicVersion: p.anthropicVersion ?? null,
       hasKey: Boolean(p.keyCiphertext),
       extraHeaders: includeHeaders ? p.extraHeaders ?? null : null,
       maxOutputTokens: p.maxOutputTokens ?? null,
@@ -136,6 +139,7 @@ export class ProviderRepo {
     return {
       type: p.type,
       baseUrl: p.baseUrl,
+      anthropicVersion: p.anthropicVersion ?? null,
       apiKey: decryptProviderKey(p, this.masterKey),
       extraHeaders: p.extraHeaders ?? null,
       proxy: this.proxies?.forProvider(p.proxyId) ?? null,

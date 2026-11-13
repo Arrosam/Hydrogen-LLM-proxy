@@ -1,4 +1,5 @@
 import { familyForProviderType, type Family } from "../core/format/family";
+import { parseAnthropicVersion, type AnthropicVersion } from "../core/format/anthropicVersion";
 import {
   buildHeaders,
   chatUrl,
@@ -14,6 +15,8 @@ import type { Model, ModelProvider as Mapping, Provider } from "../db/schema";
 /** A resolved upstream target: everything a send needs to reach one provider. */
 export interface ResolvedTarget {
   family: Family;
+  /** The chosen endpoint's effective format version, never a client header. */
+  anthropicVersion?: AnthropicVersion;
   upstreamModel: string;
   url: string;
   headers: Record<string, string>;
@@ -171,9 +174,13 @@ export class Catalog {
       ...this.providers.toUpstream(provider),
       type: chosen.type,
       baseUrl: chosen.baseUrl,
+      // A GA primary must not promote an unversioned alternate to GA.
+      anthropicVersion: chosen.anthropicVersion ?? null,
     };
+    const family = familyForProviderType(chosen.type);
     return {
-      family: familyForProviderType(chosen.type),
+      family,
+      ...(family === "anthropic" ? { anthropicVersion: parseAnthropicVersion(chosen.anthropicVersion) } : {}),
       upstreamModel: mapping.upstreamModel,
       url: chatUrl(upstream),
       headers: buildHeaders(upstream),

@@ -1,3 +1,6 @@
+import type { AnthropicVersion } from "../../server/src/core/format/anthropicVersion";
+export type { AnthropicVersion };
+
 export type Role = "admin" | "manager";
 /** A wire format. Same three the server calls a Family. */
 export type Family = "openai_completion" | "anthropic" | "openai_responses";
@@ -12,17 +15,22 @@ export interface User {
   createdAt: number;
 }
 
-export interface Provider {
-  id: number;
-  name: string;
+export interface ProviderEndpoint {
   type: ProviderType;
   baseUrl: string;
+  anthropicVersion?: AnthropicVersion | null;
+}
+
+export interface Provider extends ProviderEndpoint {
+  id: number;
+  name: string;
   hasKey: boolean;
   extraHeaders: Record<string, string> | null;
   /** Optional hard cap on output tokens (thinking budgets fit under it). null = none. */
   maxOutputTokens: number | null;
   enabled: boolean;
-  createdAt: number;  altEndpoints?: Array<{ type: ProviderType; baseUrl: string }> | null;
+  createdAt: number;
+  altEndpoints?: ProviderEndpoint[] | null;
   /** Egress proxy this provider's upstream traffic is routed through. */
   proxyId?: number | null;
 }
