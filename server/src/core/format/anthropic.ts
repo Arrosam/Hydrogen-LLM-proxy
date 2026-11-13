@@ -10,22 +10,37 @@ import {
   type ImagePart,
   type Message,
   type StopReason,
-  type TextPart,
   type Tool,
   type ToolChoice,
   type ToolUsePart,
 } from "../ir/content";
 import type { GenerationParams, ThinkingLevel } from "../ir/params";
+import { parseAnthropicVersion, validateAnthropicBody, type AnthropicVersion } from "./anthropicVersion";
 import { ThinkingPolicy } from "../ir/thinking";
 import { parseSSE, safeParseJson, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
-import { applyNonCanonical, assertToolFamily, collectPassthrough, num, numOrUndef, safeJsonParse } from "./wire";
+import { applyNonCanonical, assertContentFamily, assertStreamFamily, assertToolFamily, collectPassthrough, num, numOrUndef } from "./wire";
+import { MAX_TOOL_ARGUMENT_BYTES, parseToolArguments, UpstreamStreamError } from "../ir/toolArguments";
 import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
 import type { SendTarget, Transport } from "../upstream/transport";
 import type { RelayResult, SendResult } from "../upstream/outcome";
 import { relayStream, sendBuffered } from "../upstream/roundtrip";
+
+const GA_NATIVE_BLOCKS = new Set(["search_result", "tool_reference", "browser_state", "container_upload"]);
+const TOOL_OPTIONS = ["type", "allowed_callers", "defer_loading", "eager_input_streaming", "input_examples"] as const;
+const CALL_METADATA = ["caller", "toolset_name"] as const;
+const RESPONSE_METADATA = ["container", "diagnostics", "stop_details", "stop_reason", "stop_sequence"] as const;
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+function pickFields(value: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, structuredClone(value[key])]));
+}
+
+function nativeBlock(value: Record<string, unknown>): ContentPart {
+  return { type: "opaque", family: "anthropic", value: structuredClone(value), required: true };
+}
 
 // --- stop reason mapping -------------------------------------------------
 
@@ -63,6 +78,13 @@ function stopToAnthropic(reason: StopReason): string {
   }
 }
 
+/** Native spelling survives only while it still describes the canonical stop.
+ * Orchestration can intentionally change a tool handoff into a local pause. */
+function responseStop(reason: StopReason, metadata?: Record<string, unknown>): string {
+  const raw = metadata?.stop_reason;
+  return typeof raw === "string" && stopReasonToStop(raw) === reason ? raw : stopToAnthropic(reason);
+}
+
 // --- block <-> part coercion ---------------------------------------------
 
 function systemToText(system: unknown): string | undefined {
@@ -89,7 +111,7 @@ function imageSourceToBlock(source: ImagePart["source"]): unknown {
   return { type: "base64", media_type: source.mediaType, data: source.data };
 }
 
-function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> = new Map()): ContentPart[] {
+function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> = new Map(), response = false): ContentPart[] {
   if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
   if (!Array.isArray(content)) return [];
   const parts: ContentPart[] = [];
@@ -97,6 +119,15 @@ function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> =
     if (!raw || typeof raw !== "object") continue;
     const b = raw as Record<string, unknown>;
     const cc = b.cache_control != null ? { cacheControl: b.cache_control } : {};
+    // Provider-native calls/results are protocol history, not local executor
+    // declarations. Native provenance is never imported as Hydrogen authority.
+    if (GA_NATIVE_BLOCKS.has(String(b.type)) || response && (b.type === "server_tool_use" || String(b.type).endsWith("_tool_result"))) {
+      parts.push(nativeBlock(b)); continue;
+    }
+    const resultObject = String(b.type).endsWith("_tool_result") && b.content != null && !Array.isArray(b.content) && typeof b.content === "object";
+    if (resultObject || (b.type === "server_tool_use" || String(b.type).endsWith("_tool_result")) && CALL_METADATA.some(key => Object.hasOwn(b, key))) {
+      parts.push(nativeBlock(b)); continue;
+    }
     switch (typeof b.type === "string" && b.type.endsWith("_tool_result") ? "server_tool_result" : b.type) {
       case "thinking":
         parts.push((typeof b.signature === "string" ? decodeReasoning(b.signature) : null) ?? { type: "reasoning", origin: "anthropic", text: String(b.thinking ?? ""), signature: b.signature != null ? String(b.signature) : undefined });
@@ -107,36 +138,40 @@ function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> =
         parts.push({ type: "reasoning", origin: "anthropic", text: "", redacted: true, signature: b.data != null ? String(b.data) : undefined });
         break;
       case "text":
-        parts.push({ type: "text", text: String(b.text ?? ""), ...cc });
+        parts.push({ type: "text", text: String(b.text ?? ""), ...(Array.isArray(b.citations) ? { citations: structuredClone(b.citations) } : {}), ...cc });
         break;
       case "image":
         parts.push({ type: "image", source: parseImageSource(b.source), ...cc });
         break;
       case "document": {
         const src = (b.source ?? {}) as Record<string, unknown>;
+        if (src.type === "text" || src.type === "content") { parts.push(nativeBlock(b)); break; }
+        const native = { anthropic: structuredClone(b) };
         const title = b.title != null ? String(b.title) : undefined;
-        if (src.type === "url") parts.push({ type: "file", source: { kind: "url", url: String(src.url ?? "") }, name: title, ...cc });
+        if (src.type === "url") parts.push({ type: "file", source: { kind: "url", url: String(src.url ?? "") }, name: title, ...native, ...cc });
         else if (src.type === "text") parts.push({ type: "text", text: String(src.data ?? ""), ...cc });
         // A handle into Anthropic's own Files API. Kept like the other families'
         // ids: replayed verbatim here, and refused loudly elsewhere rather than
         // dropped, which would send the prompt on without its attachment.
         else if (src.type === "file" && typeof src.file_id === "string" && src.file_id) {
-          parts.push({ type: "file", source: { kind: "file_id", id: src.file_id, family: "anthropic" }, name: title, ...cc });
+          parts.push({ type: "file", source: { kind: "file_id", id: src.file_id, family: "anthropic" }, name: title, ...native, ...cc });
         }
         else if (src.type !== "base64") throw new FormatConversionError(`unsupported Anthropic document source: ${String(src.type)}`);
-        else if (src.data != null) parts.push({ type: "file", source: { kind: "base64", mediaType: String(src.media_type ?? "application/pdf"), data: String(src.data) }, name: title, ...cc });
+        else if (src.data != null) parts.push({ type: "file", source: { kind: "base64", mediaType: String(src.media_type ?? "application/pdf"), data: String(src.data) }, name: title, ...native, ...cc });
         else throw new FormatConversionError("Anthropic base64 document source is missing data");
         break;
       }
       case "tool_use":
-        parts.push({ type: "tool_use", id: String(b.id ?? genId("toolu")), name: String(b.name ?? ""), input: b.input ?? {}, ...cc });
+        parts.push({ type: "tool_use", id: String(b.id ?? genId("toolu")), name: String(b.name ?? ""), input: b.input ?? {}, ...(CALL_METADATA.some(key => Object.hasOwn(b, key)) ? { anthropic: pickFields(b, CALL_METADATA) } : {}), ...cc });
         break;
       case "tool_result":
         parts.push({
           type: "tool_result",
           toolUseId: String(b.tool_use_id ?? ""),
-          content: blocksToParts(b.content, pendingUses).filter((p): p is TextPart | ImagePart => p.type === "text" || p.type === "image"),
-          isError: b.is_error === true ? true : undefined,
+          content: blocksToParts(b.content, pendingUses),
+          ...(typeof b.content === "string" ? { contentString: true } : {}),
+          ...(b.toolset_name != null ? { anthropic: { toolset_name: b.toolset_name } } : {}),
+          isError: typeof b.is_error === "boolean" ? b.is_error : undefined,
           ...cc,
         });
         break;
@@ -216,7 +251,7 @@ function partsToBlocks(parts: ContentPart[]): unknown[] {
   for (const p of parts) {
     switch (p.type) {
       case "text":
-        blocks.push({ type: "text", text: p.text, ...cc(p) });
+        blocks.push({ type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}), ...cc(p) });
         break;
       case "reasoning":
         // Foreign opaque data cannot verify on this upstream. Keep readable text only.
@@ -232,6 +267,7 @@ function partsToBlocks(parts: ContentPart[]): unknown[] {
         break;
       case "file":
         blocks.push({
+          ...p.anthropic,
           type: "document",
           source: documentSource(p.source),
           ...(p.name ? { title: p.name } : {}),
@@ -245,13 +281,13 @@ function partsToBlocks(parts: ContentPart[]): unknown[] {
         }
         break;
       case "opaque":
-        if (p.family === "anthropic") blocks.push(p.value);
+        if (p.family === "anthropic") blocks.push(structuredClone(p.value));
         break; // another family's private part; nothing Anthropic can carry
       case "tool_use":
-        blocks.push({ type: p.serverTool ? "server_tool_use" : "tool_use", id: p.id, name: p.name, input: p.input ?? {}, ...cc(p) });
+        blocks.push({ type: p.serverTool ? "server_tool_use" : "tool_use", id: p.id, name: p.name, input: p.input ?? {}, ...p.anthropic, ...cc(p) });
         break;
       case "tool_result":
-        blocks.push({ type: "tool_result", tool_use_id: p.toolUseId, content: partsToBlocks(p.content), ...(p.isError ? { is_error: true } : {}), ...cc(p) });
+        blocks.push({ type: "tool_result", tool_use_id: p.toolUseId, content: p.contentString ? p.content.map(part => part.type === "text" ? part.text : "").join("") : partsToBlocks(p.content), ...(p.isError != null ? { is_error: p.isError } : {}), ...p.anthropic, ...cc(p) });
         break;
     }
   }
@@ -278,6 +314,8 @@ function parseTools(raw: unknown): Tool[] | undefined {
       name: String(tool.name),
       description: tool.description ? String(tool.description) : undefined,
       parameters: (tool.input_schema as Record<string, unknown>) ?? { type: "object", properties: {} },
+      ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {}),
+      ...(TOOL_OPTIONS.some(key => Object.hasOwn(tool, key)) ? { anthropic: pickFields(tool, TOOL_OPTIONS) } : {}),
       ...(tool.cache_control != null ? { cacheControl: tool.cache_control } : {}),
     });
   }
@@ -329,6 +367,7 @@ function parseThinking(body: Record<string, unknown>): ThinkingLevel | undefined
   const cfg = body.thinking as Record<string, unknown> | undefined;
   if (!cfg || typeof cfg !== "object") return undefined;
   if (cfg.type === "disabled") return "disabled";
+  if (cfg.type === "between_tools") return "between_tools";
   if (cfg.type === "enabled") {
     const budget = numOrUndef(cfg.budget_tokens);
     return budget != null ? { budget } : "enabled";
@@ -349,9 +388,8 @@ const RESERVED = new Set([
   "stream",
   "tools",
   "tool_choice",
-  "temperature",
-  "top_p",
-  "top_k",
+  // Sampling keys also ride passthrough so explicit nonnumeric/null presence
+  // survives canonical parsing and cannot evade the target version validator.
   "max_tokens",
   "stop_sequences",
   "thinking",
@@ -372,6 +410,12 @@ function parseParams(body: Record<string, unknown>): GenerationParams {
   if (meta && typeof meta.user_id === "string" && meta.user_id) params.user = meta.user_id;
   const thinking = parseThinking(body);
   if (thinking) params.thinking = thinking;
+  const output = body.output_config as Record<string, unknown> | undefined;
+  if (output && (EFFORTS as readonly unknown[]).includes(output.effort)) params.anthropicEffort = output.effort as GenerationParams["anthropicEffort"];
+  const format = output?.format as Record<string, unknown> | undefined;
+  if (format?.type === "json_schema" && format.schema && typeof format.schema === "object") {
+    params.responseFormat = { type: "json_schema", schema: structuredClone(format.schema) as Record<string, unknown> };
+  }
   if (body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
     params.anthropicThinking = { ...body.thinking as Record<string, unknown> };
   }
@@ -386,7 +430,9 @@ function parseParams(body: Record<string, unknown>): GenerationParams {
 export class AnthropicRequest extends Request {
   readonly family = "anthropic" as const;
 
-  static parse(body: Record<string, unknown>): AnthropicRequest {
+  static parse(body: Record<string, unknown>, version?: AnthropicVersion): AnthropicRequest {
+    const contract = parseAnthropicVersion(version);
+    validateAnthropicBody(body, contract);
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
     const messages: Message[] = [];
     // Server-tool uses and their results are separate messages, so pairing them
@@ -395,10 +441,11 @@ export class AnthropicRequest extends Request {
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== "object") continue;
       const m = raw as Record<string, unknown>;
-      const role = m.role === "assistant" ? "assistant" : "user";
-      messages.push({ role, content: blocksToParts(m.content, pendingServerTools) });
+      if (m.role !== "assistant" && m.role !== "user" && m.role !== "system") throw new FormatConversionError("Unsupported Anthropic message role");
+      messages.push({ role: m.role, content: blocksToParts(m.content, pendingServerTools), anthropic: true });
     }
     return new AnthropicRequest({
+      anthropicVersion: contract,
       requestedService: String(body.model ?? ""),
       system: systemToText(body.system),
       // A block array carries per-block cache_control that the flattened text
@@ -417,13 +464,15 @@ export class AnthropicRequest extends Request {
 
   render(target: RenderTarget): Record<string, unknown> {
     assertToolFamily(this.tools, this.toolChoice, this.family);
+    assertContentFamily(this.messages.flatMap(message => message.content), this.family);
     // Thinking blocks are kept, not stripped: this family REQUIRES the history's
     // thinking back when thinking mode is on — DeepSeek's Anthropic-compatible
     // endpoint answers a request whose assistant turns have none with
     // "content[].thinking in the thinking mode must be passed back" (4028).
-    // They also have to lead their message, which is not the order an OpenAI
-    // ingress produces.
-    const messages = orderReasoningFirst(this.messages).map((m) => ({ role: m.role, content: partsToBlocks(m.content) }));
+    // Signed native thinking must remain at its original prefix position.
+    // Only foreign histories need the legacy leading-reasoning normalization.
+    const messages = this.messages.map(m => ({ role: m.role,
+      content: partsToBlocks(m.anthropic ? m.content : orderReasoningFirst([m])[0]!.content) }));
     const p = this.params;
     // An OpenAI-family client that signalled caching intent gets the breakpoint
     // planted for it: on the last cacheable block of the last message, so each
@@ -460,7 +509,7 @@ export class AnthropicRequest extends Request {
       // were explicitly rejected before reaching this renderer.
       const rendered = this.tools
         .filter((t) => !t.raw || t.raw.family === "anthropic")
-        .map((t) => (t.raw ? t.raw.value : { name: t.name, description: t.description, input_schema: t.parameters, ...(t.cacheControl != null ? { cache_control: t.cacheControl } : {}) }));
+        .map((t) => (t.raw ? t.raw.value : { name: t.name, description: t.description, input_schema: t.parameters, ...t.anthropic, ...(t.strict != null ? { strict: t.strict } : {}), ...(t.cacheControl != null ? { cache_control: t.cacheControl } : {}) }));
       if (rendered.length) out.tools = rendered;
     }
     if (this.toolChoice) out.tool_choice = toolChoiceToAnthropic(this.toolChoice);
@@ -477,13 +526,12 @@ export class AnthropicRequest extends Request {
     if (p.topK != null) out.top_k = p.topK;
     if (p.stop && p.stop.length) out.stop_sequences = p.stop;
     if (this.stream) out.stream = true;
-    // This family has no response_format; a JSON contract silently vanishing is
-    // worse than a blunt instruction, so say it in the system prompt.
-    if (p.responseFormat && p.responseFormat.type !== "text") {
-      const schema = p.responseFormat.type === "json_schema" ? ` matching this JSON Schema: ${JSON.stringify(p.responseFormat.schema)}` : "";
-      const jsonNote = `Respond ONLY with a valid JSON object${schema}. No prose, no markdown fences.`;
-      out.system = this.system ? `${this.system}\n\n${jsonNote}` : jsonNote;
-    }
+    const ownOutput = p.passthrough?.family === "anthropic" ? p.passthrough.params.output_config : undefined;
+    const output = ownOutput && typeof ownOutput === "object" && !Array.isArray(ownOutput) ? { ...ownOutput as Record<string, unknown> } : {};
+    if (p.responseFormat?.type === "json_schema") output.format = { type: "json_schema", schema: p.responseFormat.schema };
+    if (p.responseFormat?.type === "json_object") throw new FormatConversionError("json_object has no equivalent Anthropic structured output schema");
+    if (p.anthropicEffort) output.effort = p.anthropicEffort;
+    if (Object.keys(output).length) out.output_config = output;
 
     // `thinking` is emitted ONLY when a level was actually set -- by the client
     // or by a step/stage override. A request that said nothing carries no field,
@@ -522,7 +570,7 @@ export class AnthropicRequest extends Request {
         // `format` outright.
         const own = p.passthrough?.family === "anthropic" ? p.passthrough.params.output_config : undefined;
         const base = own && typeof own === "object" && !Array.isArray(own) ? (own as Record<string, unknown>) : {};
-        out.output_config = { ...base, effort: tf.effort };
+        out.output_config = { ...base, ...(out.output_config as Record<string, unknown> | undefined), effort: tf.effort };
       }
     }
     if (tf.max_tokens != null) out.max_tokens = tf.max_tokens;
@@ -533,6 +581,7 @@ export class AnthropicRequest extends Request {
       const meta = (out.metadata ?? {}) as Record<string, unknown>;
       if (meta.user_id == null) out.metadata = { ...meta, user_id: p.user };
     }
+    validateAnthropicBody(out, parseAnthropicVersion(target.anthropicVersion));
     return out;
   }
 
@@ -554,29 +603,16 @@ export class AnthropicResponse extends Response {
   readonly family = "anthropic" as const;
 
   static parse(body: Record<string, unknown>): AnthropicResponse {
-    const content = blocksToParts(body.content).filter(
-      (p) => p.type === "text" || p.type === "tool_use" || p.type === "reasoning" || p.type === "server_tool_result",
-    );
+    const content = blocksToParts(body.content, new Map(), true);
     const usage = (body.usage ?? {}) as Record<string, unknown>;
-    const completionTokens = numOrUndef(usage.output_tokens) ?? 0;
-    const reasoningTokens = thinkingTokens(usage);
-    const cachedInputTokens = numOrUndef(usage.cache_read_input_tokens);
-    const cacheCreationInputTokens = numOrUndef(usage.cache_creation_input_tokens);
-    // This wire reports `input_tokens` EXCLUSIVE of both cache counters; the
-    // canonical prompt count includes them (ir/usage.ts).
-    const promptTokens = foldCacheIntoPrompt(numOrUndef(usage.input_tokens) ?? 0, cachedInputTokens, cacheCreationInputTokens);
     return new AnthropicResponse({
       id: String(body.id ?? genId("msg")),
       model: String(body.model ?? ""),
       created: nowSeconds(),
       content,
       stopReason: stopReasonToStop(body.stop_reason as string | null),
-      usage: {
-        promptTokens, completionTokens, totalTokens: promptTokens + completionTokens,
-        ...(reasoningTokens != null ? { reasoningTokens } : {}),
-        ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
-        ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
-      },
+      anthropic: pickFields(body, RESPONSE_METADATA),
+      usage: usageOf(usage),
     });
   }
 
@@ -584,16 +620,18 @@ export class AnthropicResponse extends Response {
    * native thinking block and no field to choose between. The content-level
    * formats (`think_tags`, `none`) were already applied before rendering. */
   renderSelf(model: string, _opts?: RenderOptions): Record<string, unknown> {
+    assertContentFamily(this.content, this.family);
     const content: unknown[] = [];
     for (const p of this.content) {
       if (p.type === "reasoning") {
         if (p.redacted) content.push({ type: "redacted_thinking", data: p.signature ?? "" });
         else content.push({ type: "thinking", thinking: p.text, ...(p.signature ? { signature: p.origin && p.origin !== "anthropic" ? encodeReasoning(p) : p.signature } : {}) });
       }
-      else if (p.type === "text") content.push({ type: "text", text: p.text });
+      else if (p.type === "opaque" && p.family === "anthropic") content.push(structuredClone(p.value));
+      else if (p.type === "text") content.push({ type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}) });
       else if (p.type === "tool_use") content.push(p.serverTool
         ? { type: "server_tool_use", id: p.id, name: p.name, input: p.input ?? {}, caller: { type: "direct" } }
-        : { type: "tool_use", id: p.id, name: p.name, input: p.input ?? {} });
+        : { type: "tool_use", id: p.id, name: p.name, input: p.input ?? {}, ...p.anthropic });
       else if (p.type === "server_tool_result") {
         // Two blocks, in the order this wire defines: the call the provider made,
         // then its result in the SAME assistant turn, paired by tool_use_id.
@@ -617,21 +655,24 @@ export class AnthropicResponse extends Response {
         });
       }
     }
-    if (content.length === 0) content.push({ type: "text", text: "" });
+    // Native zero-output cache prewarm is genuinely empty, not invented text.
+    if (content.length === 0 && !this.anthropic) content.push({ type: "text", text: "" });
     return {
+      ...this.anthropic,
       id: this.id,
       type: "message",
       role: "assistant",
       model,
       content,
-      stop_reason: stopToAnthropic(this.stopReason),
-      stop_sequence: null,
+      stop_reason: responseStop(this.stopReason, this.anthropic),
+      stop_sequence: this.anthropic?.stop_sequence ?? null,
       usage: {
+        ...this.usage.anthropic,
         // Back to this wire's exclusive convention: its clients add the three
         // together, so leaving the cache share inside input_tokens would make
         // every cached turn count twice.
         input_tokens: uncachedPromptTokens(this.usage), output_tokens: this.usage.completionTokens,
-        ...(this.usage.reasoningTokens != null ? { output_tokens_details: { thinking_tokens: this.usage.reasoningTokens } } : {}),
+        ...(this.usage.reasoningTokens != null ? { output_tokens_details: { ...(this.usage.anthropic?.output_tokens_details as Record<string, unknown> | undefined), thinking_tokens: this.usage.reasoningTokens } } : {}),
         ...(this.usage.cachedInputTokens != null ? { cache_read_input_tokens: this.usage.cachedInputTokens } : {}),
         ...(this.usage.cacheCreationInputTokens != null ? { cache_creation_input_tokens: this.usage.cacheCreationInputTokens } : {}),
       },
@@ -640,361 +681,371 @@ export class AnthropicResponse extends Response {
 
   static async *parseStream(readable: AsyncIterable<Buffer | string>): AsyncGenerator<StreamEvent> {
     let stopReason: StopReason = null;
-    // The uncached remainder as this wire reports it; folded into the
-    // canonical inclusive count at every point one leaves this parser.
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let reasoningTokens: number | undefined;
-    let cachedInputTokens: number | undefined;
-    // Cache WRITES are reported here too, and were the one usage field the
-    // streaming path dropped while the buffered path kept it -- so the same
-    // request billed a cache write invisibly when it streamed.
-    let cacheCreationInputTokens: number | undefined;
-    const toolBlocks = new Set<number>();
-    const initialToolInput = new Map<number, unknown>();
-    const toolHasDelta = new Set<number>();
-    const serverBlocks = new Map<number, { id: string; name: string; input: unknown; args: string }>();
-    const serverNames = new Map<string, string>();
-    // Thinking blocks stream their signature in a trailing signature_delta;
-    // hold it per block and attach it to the reasoning_stop. A redacted block is
-    // the exception: its opaque bytes arrive whole in content_block_start.data
-    // and no delta of any kind follows, so the payload is captured there.
-    const thinkingBlocks = new Map<number, { signature?: string; redacted?: boolean }>();
+    let rawUsage: Record<string, unknown> = {};
+    let anthropic: Record<string, unknown> = {};
+    type BlockState = { block: Record<string, unknown>; args: string[]; hasDelta: boolean; highSurrogate: boolean };
+    const blocks = new Map<number, BlockState>();
+    let argumentBytes = 0;
+    const checkArguments = (): void => {
+      if (argumentBytes > MAX_TOOL_ARGUMENT_BYTES) throw new UpstreamStreamError("Upstream tool arguments exceed the 25 MiB limit");
+    };
+    const appendArguments = (state: BlockState, text: string): void => {
+      let added = Buffer.byteLength(text);
+      if (text) {
+        const first = text.charCodeAt(0), last = text.charCodeAt(text.length - 1);
+        if (state.highSurrogate) added += first >= 0xdc00 && first <= 0xdfff ? 1 : 3;
+        state.highSurrogate = last >= 0xd800 && last <= 0xdbff;
+        if (state.highSurrogate) added -= 3;
+      }
+      argumentBytes += added;
+      checkArguments();
+      state.args.push(text); state.hasDelta = true;
+    };
+    const accounting = (data: Record<string, unknown>): void => {
+      rawUsage = mergeUsageSnapshot(rawUsage, data.usage);
+      anthropic = { ...anthropic, ...pickFields(data, RESPONSE_METADATA) };
+      if (Object.hasOwn(data, "stop_reason")) stopReason = stopReasonToStop(data.stop_reason as string | null);
+    };
 
     for await (const frame of parseSSE(readable)) {
       const data = safeParseJson(frame.data);
       if (!data) continue;
       const type = frame.event ?? String(data.type ?? "");
       if (type === "error" || data.error != null) {
-        yield providerErrorEvent(data.error ?? data, usageOf(inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens, reasoningTokens));
+        yield { ...providerErrorEvent(data.error ?? data, usageOf(rawUsage)), anthropic };
         return;
       }
-
       switch (type) {
         case "message_start": {
           const message = (data.message ?? {}) as Record<string, unknown>;
-          const usage = (message.usage ?? {}) as Record<string, unknown>;
-          inputTokens = num(usage.input_tokens);
-          outputTokens = num(usage.output_tokens);
-          if (thinkingTokens(usage) != null) reasoningTokens = thinkingTokens(usage);
-          if (numOrUndef(usage.cache_read_input_tokens) != null) cachedInputTokens = num(usage.cache_read_input_tokens);
-          if (numOrUndef(usage.cache_creation_input_tokens) != null) cacheCreationInputTokens = num(usage.cache_creation_input_tokens);
-          yield {
-            type: "start",
-            id: String(message.id ?? genId("msg")),
-            model: String(message.model ?? ""),
-            created: nowSeconds(),
-            inputTokens: foldCacheIntoPrompt(inputTokens, cachedInputTokens, cacheCreationInputTokens),
-            ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
-            ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
-          };
+          accounting(message);
+          const usage = usageOf(rawUsage);
+          yield { type: "start", id: String(message.id ?? genId("msg")), model: String(message.model ?? ""), created: nowSeconds(),
+            inputTokens: usage.promptTokens, cachedInputTokens: usage.cachedInputTokens,
+            cacheCreationInputTokens: usage.cacheCreationInputTokens, usage, anthropic };
           break;
         }
         case "content_block_start": {
           const index = num(data.index);
-          const block = (data.content_block ?? {}) as Record<string, unknown>;
-          if (block.type === "server_tool_use") {
-            const call = { id: String(block.id ?? genId("srv")), name: String(block.name ?? ""), input: block.input ?? {}, args: "" };
-            serverBlocks.set(index, call);
-            serverNames.set(call.id, call.name);
-          } else if (typeof block.type === "string" && (block.type.endsWith("_tool_result") || block.type === "web_search_result" || block.type === "server_tool_result")) {
-            const id = String(block.tool_use_id ?? "");
-            const errorCode = (block.content as { error_code?: unknown } | null)?.error_code;
-            yield { type: "server_tool_result", family: "anthropic", id, name: serverNames.get(id) ?? "server_tool", blockType: String(block.type), content: Array.isArray(block.content) ? block.content : [], ...(typeof errorCode === "string" ? { errorCode } : {}), ...(!serverNames.has(id) ? { resultOnly: true } : {}) };
-          } else if (block.type === "tool_use") {
-            toolBlocks.add(index);
-            initialToolInput.set(index, block.input ?? {});
-            yield { type: "tool_start", index, id: String(block.id ?? genId("toolu")), name: String(block.name ?? "") };
+          const block = structuredClone((data.content_block ?? {}) as Record<string, unknown>);
+          blocks.set(index, { block, args: [], hasDelta: false, highSurrogate: false });
+          if (block.type === "tool_use") {
+            yield { type: "tool_start", index, id: String(block.id ?? genId("toolu")), name: String(block.name ?? ""),
+              ...(CALL_METADATA.some(key => Object.hasOwn(block, key)) ? { anthropic: pickFields(block, CALL_METADATA) } : {}) };
           } else if (block.type === "text") {
-            if (typeof block.text === "string" && block.text) yield { type: "text_delta", text: block.text };
+            yield { type: "text_start", index, part: { type: "text", text: "",
+              ...(Array.isArray(block.citations) ? { citations: [] } : {}),
+              ...(block.cache_control != null ? { cacheControl: block.cache_control } : {}) } };
+            if (typeof block.text === "string" && block.text) yield { type: "text_delta", index, text: block.text };
+            for (const citation of Array.isArray(block.citations) ? block.citations : []) yield { type: "citations_delta", index, citation };
           } else if (block.type === "thinking" || block.type === "redacted_thinking") {
             const redacted = block.type === "redacted_thinking";
-            const data = redacted && typeof block.data === "string" && block.data ? block.data : undefined;
-            thinkingBlocks.set(index, { signature: data ?? (typeof block.signature === "string" ? block.signature : undefined), redacted });
-            yield { type: "reasoning_start", origin: "anthropic", ...(redacted ? { redacted: true, signature: data } : {}) };
-            if (!redacted && typeof block.thinking === "string" && block.thinking) yield { type: "reasoning_delta", text: block.thinking };
+            const signature = redacted ? block.data : block.signature;
+            yield { type: "reasoning_start", index, origin: "anthropic",
+              ...(typeof signature === "string" ? { signature } : {}), ...(redacted ? { redacted: true } : {}) };
+            if (!redacted && typeof block.thinking === "string" && block.thinking) yield { type: "reasoning_delta", index, text: block.thinking };
           }
           break;
         }
         case "content_block_delta": {
           const index = num(data.index);
+          const state = blocks.get(index);
+          if (!state) break;
           const delta = (data.delta ?? {}) as Record<string, unknown>;
-          if (delta.type === "text_delta" && typeof delta.text === "string") yield { type: "text_delta", text: delta.text };
-          else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") yield { type: "reasoning_delta", text: delta.thinking };
-          else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
-            const tb = thinkingBlocks.get(index);
-            if (tb) tb.signature = (tb.signature ?? "") + delta.signature;
+          if (state.block.type === "text" && delta.type === "text_delta" && typeof delta.text === "string") {
+            yield { type: "text_delta", index, text: delta.text };
+          } else if (state.block.type === "text" && delta.type === "citations_delta" && Object.hasOwn(delta, "citation")) {
+            yield { type: "citations_delta", index, citation: delta.citation };
+          } else if (state.block.type === "thinking" && delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            yield { type: "reasoning_delta", index, text: delta.thinking };
+          } else if (state.block.type === "thinking" && delta.type === "signature_delta" && typeof delta.signature === "string") {
+            state.block.signature = String(state.block.signature ?? "") + delta.signature;
+          } else if ((state.block.type === "tool_use" || state.block.type === "server_tool_use") && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+            appendArguments(state, delta.partial_json);
+            if (state.block.type === "tool_use") yield { type: "tool_args_delta", index, delta: delta.partial_json };
           }
-          else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-            const call = serverBlocks.get(index);
-            if (call) call.args += delta.partial_json;
-            else {
-              toolHasDelta.add(index);
-              yield { type: "tool_args_delta", index, delta: delta.partial_json };
-            }
-          }
+          // Unknown event/delta extensions are ignored, never interpreted as text.
           break;
         }
         case "content_block_stop": {
           const index = num(data.index);
-          if (serverBlocks.has(index)) {
-            const call = serverBlocks.get(index)!;
-            serverBlocks.delete(index);
-            yield { type: "server_tool_start", family: "anthropic", id: call.id, name: call.name, input: call.args ? safeJsonParse(call.args) : call.input };
-          } else if (toolBlocks.has(index)) {
-            toolBlocks.delete(index);
-            if (!toolHasDelta.has(index)) yield { type: "tool_args_delta", index, delta: JSON.stringify(initialToolInput.get(index) ?? {}) };
-            initialToolInput.delete(index);
-            toolHasDelta.delete(index);
-            yield { type: "tool_stop", index };
-          } else if (thinkingBlocks.has(index)) {
-            const tb = thinkingBlocks.get(index)!;
-            thinkingBlocks.delete(index);
-            const replay = tb.signature ? decodeReasoning(tb.signature) : null;
-            yield { type: "reasoning_stop", origin: replay?.origin ?? "anthropic", id: replay?.itemId, signature: replay?.signature ?? tb.signature, ...(tb.redacted ? { redacted: true } : {}) };
-          }
+          const state = blocks.get(index);
+          if (!state) break;
+          blocks.delete(index);
+          const block = state.block;
+          if (block.type === "tool_use" || block.type === "server_tool_use") {
+            if (state.highSurrogate) { argumentBytes += 3; checkArguments(); }
+            const args = state.hasDelta ? state.args.join("") : JSON.stringify(block.input ?? {});
+            if (!state.hasDelta) { argumentBytes += Buffer.byteLength(args); checkArguments(); }
+            block.input = parseToolArguments(args);
+            if (block.type === "tool_use") {
+              if (!state.hasDelta) yield { type: "tool_args_delta", index, delta: args };
+              yield { type: "tool_stop", index };
+            } else yield { type: "content_part", index, part: nativeBlock(block) };
+          } else if (block.type === "text") yield { type: "text_stop", index };
+          else if (block.type === "thinking" || block.type === "redacted_thinking") {
+            const signature = block.type === "redacted_thinking" ? block.data : block.signature;
+            const replay = typeof signature === "string" ? decodeReasoning(signature) : null;
+            yield { type: "reasoning_stop", index, origin: replay?.origin ?? "anthropic", id: replay?.itemId,
+              ...(typeof signature === "string" ? { signature: replay?.signature ?? signature } : {}),
+              ...(block.type === "redacted_thinking" ? { redacted: true } : {}) };
+          } else yield { type: "content_part", index, part: nativeBlock(block) };
           break;
         }
         case "message_delta": {
-          const delta = (data.delta ?? {}) as Record<string, unknown>;
-          if (delta.stop_reason) stopReason = stopReasonToStop(delta.stop_reason as string);
-          const usage = (data.usage ?? {}) as Record<string, unknown>;
-          if (usage.output_tokens != null) outputTokens = num(usage.output_tokens);
-          // Some providers report the real prompt count -- and the cache
-          // counters -- only here, at the end.
-          if (numOrUndef(usage.input_tokens) != null) inputTokens = num(usage.input_tokens);
-          if (thinkingTokens(usage) != null) reasoningTokens = thinkingTokens(usage);
-          if (numOrUndef(usage.cache_read_input_tokens) != null) cachedInputTokens = num(usage.cache_read_input_tokens);
-          if (numOrUndef(usage.cache_creation_input_tokens) != null) cacheCreationInputTokens = num(usage.cache_creation_input_tokens);
-          yield { type: "usage", usage: usageOf(inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens, reasoningTokens) };
+          accounting(data);
+          accounting((data.delta ?? {}) as Record<string, unknown>);
+          yield { type: "usage", usage: usageOf(rawUsage) };
           break;
         }
-        case "message_stop": {
-          const stopUsage = (data.usage ?? {}) as Record<string, unknown>;
-          if (thinkingTokens(stopUsage) != null) reasoningTokens = thinkingTokens(stopUsage);
-          if (numOrUndef(stopUsage.cache_read_input_tokens) != null) cachedInputTokens = num(stopUsage.cache_read_input_tokens);
-          if (numOrUndef(stopUsage.cache_creation_input_tokens) != null) cacheCreationInputTokens = num(stopUsage.cache_creation_input_tokens);
-          if (numOrUndef(stopUsage.output_tokens) != null) outputTokens = num(stopUsage.output_tokens);
-          if (numOrUndef(stopUsage.input_tokens) != null) inputTokens = num(stopUsage.input_tokens);
-          yield {
-            type: "finish",
-            stopReason,
-            usage: usageOf(inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens, reasoningTokens),
-          };
+        case "message_stop":
+          accounting(data);
+          yield { type: "finish", stopReason, usage: usageOf(rawUsage), anthropic, ...(blocks.size ? { incomplete: true } : {}) };
           return;
-        }
-        default:
-          break;
       }
     }
-    // Reached only when the stream ended without a message_stop -- truncated.
-    yield { type: "finish", stopReason, usage: usageOf(inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens, reasoningTokens), incomplete: true };
+    // EOF, including a stream with only metadata, never proves completion.
+    yield { type: "finish", stopReason, usage: usageOf(rawUsage), anthropic, incomplete: true };
   }
 
   static async *serializeStream(events: AsyncGenerator<StreamEvent>, ctx: StreamContext): AsyncGenerator<string> {
     let id = genId("msg");
-    const model = ctx.model;
-    // Held in this wire's own exclusive form, so every frame that states them
-    // states the split its clients expect.
-    let inputTokens = 0;
-    let cacheReadTokens: number | undefined;
-    let cacheWriteTokens: number | undefined;
-    let outputTokens = 0;
+    let usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    let anthropic: Record<string, unknown> = {};
+    let started = false;
     let nextIndex = 0;
-    let textOpen = false;
-    let textIndex = 0;
-    let reasoningOpen = false;
-    let reasoningIndex = 0;
-    // A redacted block must be reproduced as `redacted_thinking` with its opaque
-    // data, not dressed up as a `thinking` block: a client replaying an empty
-    // thinking block back to the upstream gets the whole request rejected.
-    let reasoningRedacted = false;
-    let reasoningText = "";
+    const usedIndexes = new Set<number>();
+    const textIndexes = new Map<number, number>();
+    let implicitText: number | undefined;
+    type ReasoningState = { index: number; text: string; signature?: string; id?: string; origin?: "anthropic" | "openai_responses" | "openai_completion"; redacted?: boolean };
+    const reasoning = new Map<number, ReasoningState>();
+    let implicitReasoning: ReasoningState | undefined;
     const toolMap = new Map<number, number>();
-    // Client-declared server tools are identified by call id, not by an index
-    // the client assigned: the proxy ran them, so there is no request-side index.
     const serverToolIndexes = new Map<string, number>();
-
     const frame = (event: string, data: Record<string, unknown>): string =>
       `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
-
-    function* closeText(): Generator<string> {
-      if (!textOpen) return;
-      yield frame("content_block_stop", { index: textIndex });
-      textOpen = false;
+    const allocate = (preferred?: number): number => {
+      const index = preferred != null && !usedIndexes.has(preferred) ? preferred : nextIndex;
+      usedIndexes.add(index); nextIndex = Math.max(nextIndex, index + 1);
+      return index;
+    };
+    const startMessage = (): string => {
+      started = true;
+      return frame("message_start", { message: { ...anthropic, id, type: "message", role: "assistant", model: ctx.model,
+        content: [], stop_reason: null, stop_sequence: null, usage: streamUsage(usage) } });
+    };
+    function* closeImplicit(): Generator<string> {
+      if (implicitText != null) {
+        yield frame("content_block_stop", { index: implicitText }); implicitText = undefined;
+      }
+      if (implicitReasoning) {
+        yield* closeReasoning(implicitReasoning); implicitReasoning = undefined;
+      }
     }
-    function* closeReasoning(): Generator<string> {
-      if (!reasoningOpen) return;
-      yield frame("content_block_stop", { index: reasoningIndex });
-      reasoningOpen = false;
-      reasoningRedacted = false;
+    function* closeReasoning(state: ReasoningState): Generator<string> {
+      if (state.signature !== undefined && !state.redacted) {
+        const signature = state.origin && state.origin !== "anthropic"
+          ? encodeReasoning({ type: "reasoning", text: state.text, signature: state.signature, itemId: state.id, origin: state.origin }) : state.signature;
+        yield frame("content_block_delta", { index: state.index, delta: { type: "signature_delta", signature } });
+      }
+      yield frame("content_block_stop", { index: state.index });
     }
+    const reasoningStart = (state: ReasoningState): string => frame("content_block_start", {
+      index: state.index, content_block: state.redacted
+        ? { type: "redacted_thinking", data: state.signature ?? "" } : { type: "thinking", thinking: "" },
+    });
 
     for await (const ev of events) {
+      assertStreamFamily(ev, "anthropic");
+      if (ev.type === "start") {
+        id = ev.id || id;
+        anthropic = pickFields(ev.anthropic ?? {}, RESPONSE_METADATA);
+        usage = ev.usage ?? { promptTokens: ev.inputTokens ?? 0, completionTokens: 0, totalTokens: ev.inputTokens ?? 0,
+          ...(ev.cachedInputTokens != null ? { cachedInputTokens: ev.cachedInputTokens } : {}),
+          ...(ev.cacheCreationInputTokens != null ? { cacheCreationInputTokens: ev.cacheCreationInputTokens } : {}) };
+        yield startMessage();
+        continue;
+      }
+      if (ev.type === "usage") { usage = ev.usage; continue; }
+      if (ev.type === "logprobs") continue;
+      // Legacy producers may omit start; still provide a valid wire envelope.
+      if (!started) yield startMessage();
       switch (ev.type) {
-        case "start":
-          id = ev.id || id;
-          cacheReadTokens = ev.cachedInputTokens;
-          cacheWriteTokens = ev.cacheCreationInputTokens;
-          inputTokens = uncachedPromptTokens({
-            promptTokens: ev.inputTokens ?? 0,
-            completionTokens: 0,
-            totalTokens: 0,
-            cachedInputTokens: cacheReadTokens,
-            cacheCreationInputTokens: cacheWriteTokens,
-          });
-          yield frame("message_start", {
-            message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: streamUsage(inputTokens, 0, cacheReadTokens, cacheWriteTokens) },
-          });
+        case "text_start": {
+          yield* closeImplicit();
+          const index = allocate(ev.index);
+          textIndexes.set(ev.index, index);
+          const part = ev.part ?? { type: "text", text: "" };
+          yield frame("content_block_start", { index, content_block: partsToBlocks([part])[0] });
           break;
-        case "text_delta":
-          if (!textOpen) {
-            yield* closeReasoning();
-            textIndex = nextIndex++;
-            textOpen = true;
-            yield frame("content_block_start", { index: textIndex, content_block: { type: "text", text: "" } });
+        }
+        case "text_delta": {
+          let index = ev.index == null ? implicitText : textIndexes.get(ev.index);
+          if (index == null) {
+            yield* closeImplicit();
+            index = allocate(ev.index);
+            if (ev.index == null) implicitText = index;
+            else textIndexes.set(ev.index, index);
+            yield frame("content_block_start", { index, content_block: { type: "text", text: "" } });
           }
-          yield frame("content_block_delta", { index: textIndex, delta: { type: "text_delta", text: ev.text } });
+          yield frame("content_block_delta", { index, delta: { type: "text_delta", text: ev.text } });
           break;
-        case "reasoning_start":
-          yield* closeText();
-          if (!reasoningOpen) {
-            reasoningIndex = nextIndex++;
-            reasoningOpen = true;
-            reasoningText = "";
-            reasoningRedacted = ev.redacted === true;
-            yield frame("content_block_start", {
-              index: reasoningIndex,
-              content_block: reasoningRedacted
-                ? { type: "redacted_thinking", data: ev.signature ?? "" }
-                : { type: "thinking", thinking: "" },
-            });
+        }
+        case "citations_delta": {
+          let index = textIndexes.get(ev.index);
+          if (index == null) {
+            yield* closeImplicit(); index = allocate(ev.index); textIndexes.set(ev.index, index);
+            yield frame("content_block_start", { index, content_block: { type: "text", text: "" } });
           }
+          yield frame("content_block_delta", { index, delta: { type: "citations_delta", citation: ev.citation } });
           break;
-        case "reasoning_delta":
-          yield* closeText();
-          if (!reasoningOpen) {
-            reasoningIndex = nextIndex++;
-            reasoningOpen = true;
-            reasoningText = "";
-            reasoningRedacted = false;
-            yield frame("content_block_start", { index: reasoningIndex, content_block: { type: "thinking", thinking: "" } });
-          }
-          // A redacted block has no readable thinking to delta; the wire form
-          // carries everything it has on the block itself.
-          if (!reasoningRedacted) {
-            reasoningText += ev.text;
-            yield frame("content_block_delta", { index: reasoningIndex, delta: { type: "thinking_delta", thinking: ev.text } });
-          }
+        }
+        case "text_stop": {
+          const index = textIndexes.get(ev.index);
+          if (index != null) { yield frame("content_block_stop", { index }); textIndexes.delete(ev.index); }
           break;
-        case "reasoning_stop":
-          if (reasoningOpen) {
-            // signature_delta belongs to a thinking block; a redacted block's
-            // bytes already went out in its content_block_start.data.
-            if (ev.signature && !reasoningRedacted) {
-              yield frame("content_block_delta", { index: reasoningIndex, delta: { type: "signature_delta", signature: ev.origin && ev.origin !== "anthropic" ? encodeReasoning({ type: "reasoning", text: reasoningText, signature: ev.signature, itemId: ev.id, origin: ev.origin }) : ev.signature } });
-            }
-            yield frame("content_block_stop", { index: reasoningIndex });
-            reasoningOpen = false;
-            reasoningRedacted = false;
+        }
+        case "reasoning_start": {
+          yield* closeImplicit();
+          const state: ReasoningState = { index: allocate(ev.index), text: "", signature: ev.signature, id: ev.id, origin: ev.origin, redacted: ev.redacted };
+          if (ev.index == null) implicitReasoning = state;
+          else reasoning.set(ev.index, state);
+          yield reasoningStart(state);
+          break;
+        }
+        case "reasoning_delta": {
+          let state = ev.index == null ? implicitReasoning : reasoning.get(ev.index);
+          if (!state) {
+            yield* closeImplicit();
+            state = { index: allocate(ev.index), text: "" };
+            if (ev.index == null) implicitReasoning = state;
+            else reasoning.set(ev.index, state);
+            yield reasoningStart(state);
+          }
+          if (!state.redacted) {
+            state.text += ev.text;
+            yield frame("content_block_delta", { index: state.index, delta: { type: "thinking_delta", thinking: ev.text } });
           }
           break;
+        }
+        case "reasoning_stop": {
+          let state = ev.index == null ? implicitReasoning : reasoning.get(ev.index);
+          if (!state && (ev.signature !== undefined || ev.redacted)) {
+            yield* closeImplicit();
+            state = { index: allocate(ev.index), text: "", signature: ev.signature, redacted: ev.redacted, id: ev.id, origin: ev.origin };
+            yield reasoningStart(state);
+          }
+          if (state) {
+            state.signature = ev.signature ?? state.signature; state.id = ev.id ?? state.id; state.origin = ev.origin ?? state.origin;
+            yield* closeReasoning(state);
+            if (ev.index == null) implicitReasoning = undefined;
+            else reasoning.delete(ev.index);
+          }
+          break;
+        }
         case "tool_start": {
-          // Close any open thinking/text block first; overlapping content blocks
-          // make a strict Anthropic client drop the unclosed one (e.g. the
-          // thinking block on a text-less, tool-only response).
-          yield* closeReasoning();
-          yield* closeText();
-          const idx = nextIndex++;
-          toolMap.set(ev.index, idx);
-          yield frame("content_block_start", { index: idx, content_block: { type: "tool_use", id: ev.id, name: ev.name, input: {} } });
+          yield* closeImplicit();
+          const index = allocate(ev.index); toolMap.set(ev.index, index);
+          yield frame("content_block_start", { index, content_block: { type: "tool_use", id: ev.id, name: ev.name, input: {}, ...ev.anthropic } });
           break;
         }
         case "tool_args_delta": {
-          const idx = toolMap.get(ev.index);
-          if (idx != null) yield frame("content_block_delta", { index: idx, delta: { type: "input_json_delta", partial_json: ev.delta } });
+          const index = toolMap.get(ev.index);
+          if (index != null) yield frame("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: ev.delta } });
           break;
         }
         case "tool_stop": {
-          const idx = toolMap.get(ev.index);
-          if (idx != null) {
-            yield frame("content_block_stop", { index: idx });
-            toolMap.delete(ev.index);
+          const index = toolMap.get(ev.index);
+          if (index != null) { yield frame("content_block_stop", { index }); toolMap.delete(ev.index); }
+          break;
+        }
+        case "content_part": {
+          yield* closeImplicit();
+          for (const [offset, block] of partsToBlocks([ev.part]).entries()) {
+            const index = allocate(offset === 0 ? ev.index : undefined);
+            yield frame("content_block_start", { index, content_block: block });
+            yield frame("content_block_stop", { index });
           }
           break;
         }
         case "server_tool_start": {
-          yield* closeReasoning();
-          yield* closeText();
+          yield* closeImplicit();
           if (ev.resultOnly) break;
-          const idx = nextIndex++;
-          serverToolIndexes.set(ev.id, idx);
-          yield frame("content_block_start", { index: idx, content_block: { type: "server_tool_use", id: ev.id, name: ev.name, input: ev.input ?? {}, caller: { type: "direct" } } });
+          const index = allocate(); serverToolIndexes.set(ev.id, index);
+          yield frame("content_block_start", { index, content_block: { type: "server_tool_use", id: ev.id, name: ev.name, input: ev.input ?? {}, caller: { type: "direct" } } });
           break;
         }
         case "server_tool_result": {
-          yield* closeReasoning();
-          yield* closeText();
-          const idx = serverToolIndexes.get(ev.id);
-          if (idx != null) yield frame("content_block_stop", { index: idx });
+          yield* closeImplicit();
+          const callIndex = serverToolIndexes.get(ev.id);
+          if (callIndex != null) yield frame("content_block_stop", { index: callIndex });
           serverToolIndexes.delete(ev.id);
           if (ev.notExecuted) break;
-          const resultIndex = nextIndex++;
-          yield frame("content_block_start", { index: resultIndex, content_block: {
-            type: ev.blockType,
-            tool_use_id: ev.id,
-            caller: { type: "direct" },
-            content: ev.errorCode !== undefined ? { type: `${ev.blockType.includes("_tool_") ? ev.blockType : ev.blockType.replace(/_result$/, "_tool_result")}_error`, error_code: ev.errorCode } : ev.content,
-          } });
-          yield frame("content_block_stop", { index: resultIndex });
+          const index = allocate();
+          yield frame("content_block_start", { index, content_block: { type: ev.blockType, tool_use_id: ev.id, caller: { type: "direct" },
+            content: ev.errorCode !== undefined ? { type: `${ev.blockType.includes("_tool_") ? ev.blockType : ev.blockType.replace(/_result$/, "_tool_result")}_error`, error_code: ev.errorCode } : ev.content } });
+          yield frame("content_block_stop", { index });
           break;
         }
-        case "finish":
-          // A truncated upstream must not be dressed up as a finished answer:
-          // no message_delta, no message_stop. relay() aborts the connection.
+        case "finish": {
+          // Truncation/failure must never be made to look like a clean terminal.
           if (ev.incomplete || ev.error) return;
-          yield* closeReasoning();
-          yield* closeText();
-          for (const idx of toolMap.values()) yield frame("content_block_stop", { index: idx });
-          toolMap.clear();
-          for (const idx of serverToolIndexes.values()) yield frame("content_block_stop", { index: idx });
-          serverToolIndexes.clear();
-          if (ev.usage) {
-            inputTokens = uncachedPromptTokens(ev.usage);
-            outputTokens = ev.usage.completionTokens;
-            if (ev.usage.cachedInputTokens != null) cacheReadTokens = ev.usage.cachedInputTokens;
-            if (ev.usage.cacheCreationInputTokens != null) cacheWriteTokens = ev.usage.cacheCreationInputTokens;
-          }
-          yield frame("message_delta", { delta: { stop_reason: stopToAnthropic(ev.stopReason), stop_sequence: null }, usage: streamUsage(inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, ev.usage?.reasoningTokens) });
+          yield* closeImplicit();
+          for (const state of reasoning.values()) yield* closeReasoning(state);
+          for (const index of [...textIndexes.values(), ...toolMap.values(), ...serverToolIndexes.values()]) yield frame("content_block_stop", { index });
+          reasoning.clear(); textIndexes.clear(); toolMap.clear(); serverToolIndexes.clear();
+          if (ev.usage) usage = ev.usage;
+          anthropic = { ...anthropic, ...pickFields(ev.anthropic ?? {}, RESPONSE_METADATA) };
+          yield frame("message_delta", { delta: { ...anthropic,
+            stop_reason: responseStop(ev.stopReason, anthropic), stop_sequence: anthropic.stop_sequence ?? null }, usage: streamUsage(usage) });
           yield frame("message_stop", {});
           break;
+        }
       }
     }
   }
 }
 
-/** Canonical usage from this wire's exclusive split. */
-function usageOf(uncached: number, output: number, cachedRead?: number, cacheWrite?: number, reasoningTokens?: number): Usage {
-  const promptTokens = foldCacheIntoPrompt(uncached, cachedRead, cacheWrite);
-  return {
-    promptTokens,
-    completionTokens: output,
-    totalTokens: promptTokens + output,
-    ...(reasoningTokens != null ? { reasoningTokens } : {}),
-    ...(cachedRead != null ? { cachedInputTokens: cachedRead } : {}),
-    ...(cacheWrite != null ? { cacheCreationInputTokens: cacheWrite } : {}),
-  };
+/** Cumulative stream snapshots replace supplied counters, never add them. A
+ * partial nested cache/server-tool object retains earlier unspecified fields. */
+function mergeUsageSnapshot(previous: Record<string, unknown>, incoming: unknown): Record<string, unknown> {
+  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return previous;
+  return { ...previous, ...Object.fromEntries(Object.entries(incoming).map(([key, value]) => {
+    const prior = Object.hasOwn(previous, key) ? previous[key] : undefined;
+    return [key, value && typeof value === "object" && !Array.isArray(value)
+      ? mergeUsageSnapshot(prior && typeof prior === "object" && !Array.isArray(prior) ? prior as Record<string, unknown> : {}, value) : value];
+  })) };
 }
 
-/** A streamed `usage` object in this wire's exclusive split. */
-function streamUsage(uncached: number, output: number, cachedRead?: number, cacheWrite?: number, reasoningTokens?: number): Record<string, unknown> {
-  return {
-    input_tokens: uncached,
-    output_tokens: output,
-    ...(reasoningTokens != null ? { output_tokens_details: { thinking_tokens: reasoningTokens } } : {}),
-    ...(cachedRead != null ? { cache_read_input_tokens: cachedRead } : {}),
-    ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite } : {}),
-  };
+/** Canonical usage from this wire's exclusive split, plus GA raw details. */
+function usageOf(raw: Record<string, unknown>): Usage {
+  const cachedInputTokens = numOrUndef(raw.cache_read_input_tokens);
+  const cacheCreationInputTokens = numOrUndef(raw.cache_creation_input_tokens);
+  const promptTokens = foldCacheIntoPrompt(num(raw.input_tokens), cachedInputTokens, cacheCreationInputTokens);
+  const completionTokens = num(raw.output_tokens);
+  const reasoningTokens = thinkingTokens(raw);
+  // Canonical counters need no duplicate metadata. Preserve unknown nested
+  // details; the renderers reconstruct thinking_tokens from reasoningTokens.
+  const { input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, ...details } = raw;
+  if (reasoningTokens != null) {
+    const { thinking_tokens, ...outputDetails } = raw.output_tokens_details as Record<string, unknown>;
+    if (Object.keys(outputDetails).length) details.output_tokens_details = outputDetails;
+    else delete details.output_tokens_details;
+  }
+  return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens,
+    ...(Object.keys(details).length ? { anthropic: structuredClone(details) } : {}),
+    ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
+    ...(reasoningTokens != null ? { reasoningTokens } : {}) };
+}
+
+/** Restore the exclusive split without dropping raw nested usage details. */
+function streamUsage(usage: Usage): Record<string, unknown> {
+  return { ...usage.anthropic, input_tokens: uncachedPromptTokens(usage), output_tokens: usage.completionTokens,
+    ...(usage.reasoningTokens != null ? { output_tokens_details: {
+      ...((usage.anthropic?.output_tokens_details ?? {}) as Record<string, unknown>), thinking_tokens: usage.reasoningTokens } } : {}),
+    ...(usage.cachedInputTokens != null ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...(usage.cacheCreationInputTokens != null ? { cache_creation_input_tokens: usage.cacheCreationInputTokens } : {}) };
 }
 
 registerFormat("anthropic", { request: AnthropicRequest, response: AnthropicResponse });

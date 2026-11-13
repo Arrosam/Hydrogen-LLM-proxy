@@ -20,6 +20,8 @@ import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
   assertToolFamily,
+  assertContentFamily,
+  assertStreamFamily,
   boolOrUndef,
   capMaxTokens,
   collectPassthrough,
@@ -400,6 +402,8 @@ export class OpenAIResponsesRequest extends Request {
 
   render(target: RenderTarget): Record<string, unknown> {
     assertToolFamily(this.tools, this.toolChoice, this.family);
+    assertContentFamily(this.messages.flatMap(message => message.content), this.family);
+    if (this.anthropicVersion && this.params.maxTokens === 0) throw new FormatConversionError("Anthropic cache prewarming cannot be represented by Responses");
     const input: Record<string, unknown>[] = [];
     // Stale (tool-less prior-turn) reasoning is shed; tool-call turns keep
     // theirs -- DeepSeek-family Responses upstreams 400 a thinking-mode tool
@@ -474,13 +478,13 @@ export class OpenAIResponsesRequest extends Request {
       if (rendered.length) out.tools = rendered;
     }
     if (this.toolChoice) out.tool_choice = toolChoiceToResponses(this.toolChoice);
-    if (p.responsesReasoning) out.reasoning = { ...p.responsesReasoning };
+    if (p.responsesReasoning || p.anthropicEffort) out.reasoning = { ...p.responsesReasoning, ...(p.anthropicEffort ? { effort: p.anthropicEffort } : {}) };
     if (p.responsesText) out.text = { ...p.responsesText };
     if (p.thinking) {
       // The thinking policy owns max_output_tokens when reasoning is on: the
       // reasoning is spent out of that same ceiling, so it has to size it.
       const tf = ThinkingPolicy.responses(p.thinking, p.maxTokens, target.providerMaxOutputTokens);
-      out.reasoning = { ...p.responsesReasoning, effort: tf.effort };
+      out.reasoning = { ...p.responsesReasoning, effort: p.anthropicEffort ?? tf.effort };
       if (tf.maxTokens != null) out.max_output_tokens = tf.maxTokens;
     } else {
       const maxTokens = capMaxTokens(p.maxTokens, target.providerMaxOutputTokens);
@@ -578,6 +582,7 @@ export class OpenAIResponsesResponse extends Response {
   /** See the note on AnthropicResponse.renderSelf: this wire has one native
    * reasoning item and no field name to choose. */
   renderSelf(model: string, _opts?: RenderOptions): Record<string, unknown> {
+    assertContentFamily(this.content, this.family);
     const output: Record<string, unknown>[] = [];
 
     for (const p of this.content) {
@@ -932,6 +937,7 @@ export class OpenAIResponsesResponse extends Response {
     let redactedItemId: string | null = null;
 
     for await (const ev of events) {
+      assertStreamFamily(ev, "openai_responses");
       switch (ev.type) {
         case "start":
           created = ev.created || created;

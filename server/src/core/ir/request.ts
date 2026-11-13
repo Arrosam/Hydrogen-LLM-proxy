@@ -1,4 +1,5 @@
 import type { Family, GenerationParams, RequestOverrides } from "./params";
+import type { AnthropicVersion } from "../format/anthropicVersion";
 import { mergeParams } from "./params";
 import {
   normalizeMessages,
@@ -12,6 +13,8 @@ import type { RelayResult, SendResult } from "../upstream/outcome";
 
 /** The canonical, format-independent request the proxy carries internally. */
 export interface RequestData {
+  /** Ingress contract identity; upstream version is independently configured. */
+  anthropicVersion?: AnthropicVersion;
   /** The model field as sent by the client (a Model Service / Micro Agent name). */
   requestedService: string;
   system?: string;
@@ -40,6 +43,7 @@ export interface RequestData {
 /** What a render needs beyond the canonical data: the concrete upstream target. */
 export interface RenderTarget {
   upstreamModel: string;
+  anthropicVersion?: AnthropicVersion;
   /** The provider's hard output-token cap; thinking budgets fit under it. */
   providerMaxOutputTokens?: number;
 }
@@ -52,6 +56,7 @@ export interface RenderTarget {
  * chooses the egress subclass at send time from the resolved provider.
  */
 export abstract class Request implements RequestData {
+  anthropicVersion?: AnthropicVersion;
   requestedService: string;
   system?: string;
   systemBlocks?: unknown[];
@@ -62,6 +67,7 @@ export abstract class Request implements RequestData {
   stream: boolean;
 
   constructor(data: RequestData) {
+    this.anthropicVersion = data.anthropicVersion;
     this.requestedService = data.requestedService;
     this.system = data.system;
     this.systemBlocks = data.systemBlocks;
@@ -92,6 +98,7 @@ export abstract class Request implements RequestData {
   /** A shallow structural copy of the canonical fields. */
   data(): RequestData {
     return {
+      ...(this.anthropicVersion ? { anthropicVersion: this.anthropicVersion } : {}),
       requestedService: this.requestedService,
       system: this.system,
       systemBlocks: this.systemBlocks,

@@ -1,4 +1,5 @@
 import type { EffortLevel, ThinkingLevel } from "./params";
+import { FormatConversionError } from "../format/errors";
 
 /** Maps thinking controls without changing the caller's output ceiling.
  * Native Anthropic options are preserved by its request adapter. */
@@ -42,6 +43,7 @@ function budgetToEffort(budget: number): EffortLevel {
 
 /** Resolve a non-disabled thinking level to a named effort. */
 function resolveEffort(thinking: Exclude<ThinkingLevel, "disabled">): EffortLevel {
+  if (thinking === "between_tools") throw new FormatConversionError("between_tools cannot be represented by an OpenAI reasoning effort");
   if (thinking === "enabled" || thinking === "auto") return "medium";
   if (typeof thinking === "object") return budgetToEffort(thinking.budget);
   return thinking;
@@ -57,7 +59,7 @@ export interface ReasoningCeiling {
 
 export interface AnthropicThinkingFields {
   /** Whether to think, with a budget for manual mode. */
-  thinking: { type: "adaptive" } | { type: "disabled" } | { type: "enabled"; budget_tokens: number };
+  thinking: { type: "adaptive" } | { type: "disabled" } | { type: "between_tools" } | { type: "enabled"; budget_tokens: number };
   /** How much to think, for `output_config.effort`. Absent when thinking is off. */
   effort?: AnthropicEffort;
   /** The client's own ceiling, bounded by the provider cap. Undefined when the
@@ -99,9 +101,11 @@ export const ThinkingPolicy = {
   ): AnthropicThinkingFields {
     // Undefined when the client named no ceiling: this wire requires max_tokens,
     // and the upstream saying so is more useful than a number nobody chose.
-    const max_tokens = clientMax != null && clientMax > 0
-      ? Math.max(1, providerCap != null ? Math.min(clientMax, providerCap) : clientMax)
+    const max_tokens = clientMax != null
+      ? Math.max(0, providerCap != null ? Math.min(clientMax, providerCap) : clientMax)
       : undefined;
+
+    if (thinking === "between_tools") return { thinking: { type: "between_tools" }, max_tokens };
 
     if (thinking === "disabled") return { thinking: { type: "disabled" }, max_tokens };
     // Explicit manual budgets remain valid on older models. For cross-family

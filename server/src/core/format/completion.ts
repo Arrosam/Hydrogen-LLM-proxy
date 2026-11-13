@@ -22,6 +22,8 @@ import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
   assertToolFamily,
+  assertContentFamily,
+  assertStreamFamily,
   boolOrUndef,
   capMaxTokens,
   collectPassthrough,
@@ -502,6 +504,8 @@ export class OpenAICompletionRequest extends Request {
 
   render(target: RenderTarget): Record<string, unknown> {
     assertToolFamily(this.tools, this.toolChoice, this.family);
+    assertContentFamily(this.messages.flatMap(message => message.content), this.family);
+    if (this.anthropicVersion && this.params.maxTokens === 0) throw new FormatConversionError("Anthropic cache prewarming cannot be represented by Chat Completions");
     const messages: Record<string, unknown>[] = [];
     if (this.system) messages.push({ role: "system", content: this.system });
 
@@ -509,6 +513,7 @@ export class OpenAICompletionRequest extends Request {
     // OpenAI-compatible endpoint rejects reasoning_content sent back to it, and
     // the rest of the family ignores it.
     for (const m of stripStaleReasoning(this.messages)) {
+      if (m.role === "system") { messages.push({ role: "system", content: textOf(m.content) }); continue; }
       if (m.role === "assistant") {
         const textParts = m.content.filter((p): p is TextPart => p.type === "text");
         // An Anthropic redacted_thinking block carries encrypted bytes and no
@@ -573,11 +578,12 @@ export class OpenAICompletionRequest extends Request {
       out.stream = true;
       out.stream_options = { include_usage: true };
     }
+    if (p.anthropicEffort && p.thinking == null) out.reasoning_effort = p.anthropicEffort;
     if (p.thinking) {
       // Reasoning shares the client ceiling; the policy only clamps it to the
       // provider cap, never grows it to make room for reasoning.
       const tf = ThinkingPolicy.openai(p.thinking, p.maxTokens, cap);
-      out.reasoning_effort = tf.effort;
+      out.reasoning_effort = p.anthropicEffort ?? tf.effort;
       if (tf.maxTokens != null) out[ceilingKey] = tf.maxTokens;
     } else {
       const maxTokens = capMaxTokens(p.maxTokens, cap);
@@ -654,6 +660,7 @@ export class OpenAICompletionResponse extends Response {
   }
 
   renderSelf(model: string, opts?: RenderOptions): Record<string, unknown> {
+    assertContentFamily(this.content, this.family);
     const text = this.text();
     // Visible reasoning is text; opaque blocks travel in client replay metadata.
     const reasoningParts = this.content.filter((p) => p.type === "reasoning" && !p.redacted);
@@ -818,6 +825,7 @@ export class OpenAICompletionResponse extends Response {
       `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, ...payload })}\n\n`;
 
     for await (const ev of events) {
+      assertStreamFamily(ev, "openai_completion");
       switch (ev.type) {
         case "start":
           id = ev.id || id;

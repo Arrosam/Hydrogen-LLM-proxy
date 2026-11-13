@@ -1,7 +1,8 @@
 /** Small wire-format coercion helpers shared by the format subclasses. */
 
-import type { ImagePart, Tool, ToolChoice } from "../ir/content";
+import type { ContentPart, ImagePart, Tool, ToolChoice } from "../ir/content";
 import type { Family, GenerationParams } from "../ir/params";
+import type { StreamEvent } from "../ir/stream";
 import { FormatConversionError } from "./errors";
 
 /** Raw provider tools/choices have no portable client-function equivalent. */
@@ -9,6 +10,37 @@ export function assertToolFamily(tools: Tool[] | undefined, choice: ToolChoice |
   const foreign = tools?.find(tool => tool.raw && tool.raw.family !== family);
   if (foreign?.raw) throw new FormatConversionError(`Tool '${foreign.name}' from ${foreign.raw.family} cannot be sent to ${family}`);
   if (choice?.type === "raw" && choice.family !== family) throw new FormatConversionError(`Native tool_choice from ${choice.family} cannot be sent to ${family}`);
+  if (family !== "anthropic" && tools?.some(tool => tool.anthropic && Object.keys(tool.anthropic).some(key => key !== "type"))) {
+    throw new FormatConversionError(`Anthropic custom tool options cannot be represented in ${family}`);
+  }
+}
+
+/** Native payloads never imply authorization. Reject loss of required protocol
+ * semantics rather than passing a reduced prompt to a different provider. */
+export function assertContentFamily(content: readonly ContentPart[], family: Family): void {
+  for (const part of content) {
+    if (part.type === "opaque" && part.required && part.family !== family) {
+      throw new FormatConversionError(`Native ${part.family} content cannot be represented in ${family}`);
+    }
+    if (part.type === "tool_result") assertContentFamily(part.content, family);
+    if (family === "anthropic") continue;
+    if (part.type === "text" && part.citations?.length ||
+        part.type === "file" && part.anthropic && (part.anthropic.citations != null || part.anthropic.context != null) ||
+        (part.type === "tool_use" || part.type === "tool_result") && part.anthropic && Object.keys(part.anthropic).length) {
+      throw new FormatConversionError(`Anthropic content metadata cannot be represented in ${family}`);
+    }
+  }
+}
+
+/** Live relays use the same semantic boundary as buffered responses. Already
+ * emitted deltas may precede an error; never report terminal success after loss. */
+export function assertStreamFamily(event: StreamEvent, family: Family): void {
+  if (event.type === "content_part") assertContentFamily([event.part], family);
+  if (event.type === "text_start" && event.part) assertContentFamily([event.part], family);
+  if (family === "anthropic") return;
+  if (event.type === "citations_delta" || event.type === "tool_start" && event.anthropic && Object.keys(event.anthropic).length) {
+    throw new FormatConversionError(`Anthropic stream metadata cannot be represented in ${family}`);
+  }
 }
 
 /**

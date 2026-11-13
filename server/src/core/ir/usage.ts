@@ -37,6 +37,8 @@ export interface Usage {
   cacheCreationInputTokens?: number;
   /** Reasoning/thinking tokens inside the completion (OpenAI reasoning_tokens). */
   reasoningTokens?: number;
+  /** Same-family GA accounting details, kept alongside the inclusive counters. */
+  anthropic?: Record<string, unknown>;
 }
 
 export const ZERO_USAGE: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -58,6 +60,23 @@ export function foldCacheIntoPrompt(uncached: number, cachedRead?: number, cache
   return uncached + (cachedRead ?? 0) + (cacheWrite ?? 0);
 }
 
+/** GA numeric accounting (including nested cache/server-tool breakdowns) adds
+ * across calls. Labels such as service_tier/speed describe the last reported
+ * call and are never concatenated or coerced into counters. Arrays are opaque;
+ * beta iteration accounting is deliberately outside this aggregation contract. */
+function mergeAnthropicUsage(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
+  const record = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+  return { ...a, ...Object.fromEntries(Object.entries(b).map(([key, right]) => {
+    const left = Object.hasOwn(a, key) ? a[key] : undefined;
+    const value = right === undefined ? left
+      : typeof left === "number" && Number.isFinite(left) && typeof right === "number" && Number.isFinite(right) ? left + right
+      : record(left) && record(right) ? mergeAnthropicUsage(left, right)
+      : right;
+    return [key, value];
+  })) };
+}
+
 /**
  * Sum two usages, detail counters included.
  *
@@ -74,6 +93,7 @@ export function addUsage(a: Usage, b: Usage): Usage {
   const cachedInputTokens = sum(a.cachedInputTokens, b.cachedInputTokens);
   const cacheCreationInputTokens = sum(a.cacheCreationInputTokens, b.cacheCreationInputTokens);
   const reasoningTokens = sum(a.reasoningTokens, b.reasoningTokens);
+  const anthropic = a.anthropic && b.anthropic ? mergeAnthropicUsage(a.anthropic, b.anthropic) : b.anthropic ?? a.anthropic;
   return {
     promptTokens: a.promptTokens + b.promptTokens,
     completionTokens: a.completionTokens + b.completionTokens,
@@ -82,5 +102,6 @@ export function addUsage(a: Usage, b: Usage): Usage {
     ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
     ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
     ...(reasoningTokens != null ? { reasoningTokens } : {}),
+    ...(anthropic ? { anthropic } : {}),
   };
 }

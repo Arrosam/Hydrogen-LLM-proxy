@@ -356,6 +356,13 @@ async function* decodeStream(events: AsyncGenerator<StreamEvent>, config: Active
       // Completion parsers emit these BEFORE the corresponding text chunk.
       // They must neither end the initial scan nor leak raw reasoning tokens.
       if (ev.type === "logprobs") continue;
+      // Text boundaries do not interrupt a configured inline decoder. Citation
+      // offsets cannot survive stripping textual reasoning, so fail explicitly
+      // rather than attach them to transformed text at the wrong positions.
+      if (ev.type === "text_start" || ev.type === "text_stop") continue;
+      if (ev.type === "citations_delta") {
+        throw new UpstreamStreamError("Citations cannot be preserved while decoding textual thinking");
+      }
       if (ev.type === "finish") {
         // Only a clean response boundary can resolve an ambiguous quotation as
         // an answer. A failed/truncated response must not promote its held tail.

@@ -9,6 +9,9 @@
 export interface TextPart {
   type: "text";
   text: string;
+  /** Native citations retain their source indexes; never flatten across blocks. */
+  citations?: unknown[];
+  anthropic?: Record<string, unknown>;
   /** Anthropic prompt-caching breakpoint, preserved verbatim for same-family replay. */
   cacheControl?: unknown;
 }
@@ -36,6 +39,8 @@ export type FileSource =
 /** A document/file attachment (PDF etc.): Anthropic `document`, Responses
  * `input_file`, Chat Completions `file` content part. */
 export interface FilePart {
+  /** Exact native document source/context/citation settings for same-family replay. */
+  anthropic?: Record<string, unknown>;
   type: "file";
   source: FileSource;
   name?: string;
@@ -49,9 +54,13 @@ export interface OpaquePart {
   type: "opaque";
   family: "openai_completion" | "anthropic" | "openai_responses";
   value: unknown;
+  /** Required native semantics must reject an incapable target, never disappear. */
+  required?: boolean;
 }
 
 export interface ToolUsePart {
+  /** Protocol data only: caller/toolset metadata never conveys local authority. */
+  anthropic?: Record<string, unknown>;
   type: "tool_use";
   id: string;
   name: string;
@@ -74,9 +83,12 @@ export interface ToolUsePart {
 }
 
 export interface ToolResultPart {
+  anthropic?: Record<string, unknown>;
   type: "tool_result";
   toolUseId: string;
-  content: Array<TextPart | ImagePart>;
+  content: ContentPart[];
+  /** Preserve the native string-vs-block-array union without a raw relay. */
+  contentString?: boolean;
   isError?: boolean;
   cacheControl?: unknown;
   /** Private ownership of an executed result, retained with the matching call
@@ -152,7 +164,9 @@ export interface ServerToolResultPart {
 export type ContentPart = TextPart | ImagePart | FilePart | OpaquePart | ToolUsePart | ToolResultPart | ReasoningPart | ServerToolResultPart;
 
 export interface Message {
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "system";
+  /** Native Anthropic histories are append-only; normalization must not rewrite them. */
+  anthropic?: boolean;
   content: ContentPart[];
   /** OpenAI Chat Completions participant name, kept for same-family replay. */
   name?: string;
@@ -168,6 +182,8 @@ export interface Tool {
   /** OpenAI structured-outputs strict flag. */
   strict?: boolean;
   cacheControl?: unknown;
+  /** Native custom-tool options, separate from executable provider declarations. */
+  anthropic?: Record<string, unknown>;
   /** A provider-executed (server-side) or otherwise family-specific tool
    * declaration, kept verbatim: replayed untouched to the SAME family. An
    * unsupported cross-family declaration rejects explicitly. */
@@ -222,9 +238,10 @@ export function toolCallsOf(parts: ContentPart[]): Array<{ id: string; name: str
 export function normalizeMessages(messages: Message[]): Message[] {
   const out: Message[] = [];
   for (const m of messages) {
+    if (m.anthropic || m.role === "system") { out.push({ ...m, content: [...m.content] }); continue; }
     if (m.content.length === 0) continue;
     const last = out[out.length - 1];
-    if (last && last.role === m.role) {
+    if (last && !last.anthropic && last.role === m.role) {
       last.content.push(...m.content);
       if (!last.name && m.name) last.name = m.name;
     } else {
@@ -288,7 +305,7 @@ export function stripStaleReasoning(messages: Message[], opts: { keepToolTurns?:
  */
 export function orderReasoningFirst(messages: Message[]): Message[] {
   return messages.map((m) => {
-    if (m.role !== "assistant" || !m.content.some((p) => p.type === "reasoning")) return m;
+    if (m.anthropic || m.role !== "assistant" || !m.content.some((p) => p.type === "reasoning")) return m;
     return {
       ...m,
       content: [

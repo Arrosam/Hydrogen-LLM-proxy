@@ -24,7 +24,7 @@ export type EffortLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max
  *  - an effort level: on at that effort
  *  - { budget }: on with an explicit thinking-token budget
  */
-export type ThinkingLevel = "disabled" | "auto" | "enabled" | EffortLevel | { budget: number };
+export type ThinkingLevel = "disabled" | "auto" | "enabled" | "between_tools" | EffortLevel | { budget: number };
 
 /** Structured-output request (OpenAI `response_format` / Anthropic tool-forced json). */
 export type ResponseFormat =
@@ -48,6 +48,8 @@ export interface GenerationParams {
   completionTokenKey?: "max_tokens" | "max_completion_tokens";
   /** Native nested options, replayed only by their own adapter. */
   anthropicThinking?: Record<string, unknown>;
+  /** Effort is independent from the thinking switch in current Messages. */
+  anthropicEffort?: EffortLevel;
   responsesReasoning?: Record<string, unknown>;
   responsesText?: Record<string, unknown>;
   stop?: string[];
@@ -105,7 +107,7 @@ export type OverridableParam = keyof GenerationParams;
  * internal controls as provider-specific wire parameters. */
 export const GENERATION_PARAM_KEYS = {
   temperature: true, topP: true, topK: true, minP: true, maxTokens: true,
-  completionTokenKey: true, anthropicThinking: true, responsesReasoning: true,
+  completionTokenKey: true, anthropicThinking: true, anthropicEffort: true, responsesReasoning: true,
   responsesText: true, stop: true, frequencyPenalty: true, presencePenalty: true,
   repetitionPenalty: true, seed: true, n: true, logprobs: true, topLogprobs: true,
   logitBias: true, responseFormat: true, parallelToolCalls: true, serviceTier: true,
@@ -131,7 +133,19 @@ export interface RequestOverrides extends Partial<GenerationParams> {
 export function mergeParams(base: GenerationParams, patch?: Partial<GenerationParams>): GenerationParams {
   if (!patch) return structuredClone(base);
   const out: GenerationParams = structuredClone(base);
-  if (patch.thinking !== undefined) out.anthropicThinking = undefined;
+  if (patch.thinking !== undefined) {
+    // An explicit service thinking override owns derived ingress mode/effort.
+    // A separately supplied effort in this same patch is applied below.
+    out.anthropicThinking = undefined;
+    out.anthropicEffort = undefined;
+    if (out.passthrough?.family === "anthropic") {
+      const output = out.passthrough.params.output_config;
+      if (output && typeof output === "object" && !Array.isArray(output)) {
+        const { effort: _effort, ...rest } = output as Record<string, unknown>;
+        out.passthrough.params.output_config = rest;
+      }
+    }
+  }
   for (const key of Object.keys(patch) as OverridableParam[]) {
     const v = patch[key];
     if (v === undefined || (key === "extra" && v === null)) continue;
