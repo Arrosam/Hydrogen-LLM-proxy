@@ -6,6 +6,8 @@ import { parse } from "../util/validate";
 import type { Container } from "../composition/container";
 import { buildRequest, parseRequest, serializeStream } from "../core/format/registry";
 import type { Family } from "../core/format/family";
+import { FormatConversionError } from "../core/format/errors";
+import type { SendResult } from "../core/upstream/outcome";
 import { MEDIA_FAMILIES, type ResolvedTarget } from "../catalog/catalog";
 import {
   buildHeaders,
@@ -394,14 +396,26 @@ async function runChat(
   }
   const t = res.target;
   const egress = buildRequest(t.family, request.data());
-  const sent = await egress.send(c.transport, {
-    upstreamModel: t.upstreamModel,
-    url: t.url,
-    headers: t.headers,
-    providerMaxOutputTokens: t.providerMaxOutputTokens,
-    timeoutMs: timeoutMs ?? 300_000,
-    proxy: t.upstream.proxy,
-  });
+  let sent: SendResult;
+  try {
+    sent = await egress.send(c.transport, {
+      upstreamModel: t.upstreamModel,
+      anthropicVersion: t.anthropicVersion,
+      url: t.url,
+      headers: t.headers,
+      providerMaxOutputTokens: t.providerMaxOutputTokens,
+      timeoutMs: timeoutMs ?? 300_000,
+      proxy: t.upstream.proxy,
+    });
+  } catch (error) {
+    // Raw probes bypass runSteps, so report the same local conversion failure
+    // without changing how unrelated transport/runtime exceptions are handled.
+    if (!(error instanceof FormatConversionError)) throw error;
+    return {
+      result: { ok: false, status: 400, kind: "error", message: error.message, retryable: false },
+      attemptPath: [rawAttempt(target, 400, Date.now() - started, "error", error.message)],
+    };
+  }
   const latencyMs = Date.now() - started;
   if (!sent.ok) {
     return {
@@ -500,6 +514,7 @@ async function runChatStream(
     const egress = buildRequest(t.family, request.data());
     const relayed = await egress.relay(c.transport, {
       upstreamModel: t.upstreamModel,
+      anthropicVersion: t.anthropicVersion,
       url: t.url,
       headers: t.headers,
       providerMaxOutputTokens: t.providerMaxOutputTokens,
@@ -540,7 +555,7 @@ async function runChatStream(
       return;
   } catch (e) {
     const cls = classifyError(e);
-    meta({ ok: false, status: 0, message: cls.message, latencyMs: Date.now() - started });
+    meta({ ok: false, status: e instanceof FormatConversionError ? 400 : 0, message: cls.message, latencyMs: Date.now() - started });
     reply.raw.end();
       return;
   }

@@ -4,6 +4,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { Family } from "../core/format/family";
 import { buildRequest, buildResponse, parseRequest } from "../core/format/registry";
+import { parseAnthropicVersion } from "../core/format/anthropicVersion";
+import { FormatConversionError } from "../core/format/errors";
 import type { Message } from "../core/ir/content";
 import type { RequestOverrides } from "../core/ir/params";
 import { ZERO_USAGE } from "../core/ir/usage";
@@ -169,7 +171,7 @@ export class ResponsesController {
     try { return await this.createOwned(req, reply, family); }
     catch (error) {
       if (error instanceof ServerToolPreflightError) return reply.code(error.statusCode).send(error.errorBody);
-      const status = error instanceof Error && "statusCode" in error ? Number(error.statusCode) : error instanceof z.ZodError ? 400 : 500;
+      const status = error instanceof Error && "statusCode" in error ? Number(error.statusCode) : error instanceof z.ZodError || error instanceof FormatConversionError ? 400 : 500;
       return reply.code(status).send(buildErrorBody(family, status, status < 500 ? (error as Error).message : "Response execution failed"));
     }
   }
@@ -188,7 +190,7 @@ export class ResponsesController {
     if (body.prompt !== undefined) throw new ResponseStateError("Provider-stored prompt templates are not supported", 400);
     if (Array.isArray(body.input)) this.validateItems(z.array(z.record(z.unknown())).parse(body.input));
     validateServerToolInput(clean, family);
-    let request = parseRequest(family, clean);
+    let request = parseRequest(family, clean, family === "anthropic" ? parseAnthropicVersion(req.headers["anthropic-version"]) : undefined);
     const allow = family === "anthropic" ? ["anthropic-beta"] : ["openai-beta", "http-referer", "x-title"];
     const forwarded: Record<string, string> = {};
     for (const name of allow) if (typeof req.headers[name] === "string") forwarded[name] = req.headers[name] as string;

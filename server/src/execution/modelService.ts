@@ -1,6 +1,7 @@
 import { addUsage, ZERO_USAGE } from "../core/ir/usage";
 import { buildRequest } from "../core/format/registry";
 import { requireAnswer } from "../core/ir/answer";
+import { FormatConversionError } from "../core/format/errors";
 import type { Family, RequestOverrides } from "../core/ir/params";
 import type { Request } from "../core/ir/request";
 import type { ToolResultPart, ToolUsePart } from "../core/ir/content";
@@ -164,7 +165,12 @@ export class ModelService {
     // Tool preflight must precede attachment downloads. Empty message content
     // renders the same effective tools/choice without needing file conversion.
     const toolRequest = buildRequest(family, { ...prepared.request.data(), messages: [] });
-    validateRenderedServerTools(toolRequest.render(target), family, prepared);
+    try { validateRenderedServerTools(toolRequest.render(target), family, prepared); }
+    catch (error) {
+      // This preliminary render checks local tool capability only. Conversion
+      // faults belong to the actual attempt, where normal fallback can run.
+      if (!(error instanceof FormatConversionError)) throw error;
+    }
   }
 
   private runtime(prepared: PreparedServerTools): ServerToolRuntime {
@@ -259,6 +265,7 @@ export class ModelService {
       const target: SendTarget = {
         thinkingParser: this.def.thinkingProcessing !== false && opts.thinkingProcessing !== false ? step.thinkingParser : undefined,
         upstreamModel: t.upstreamModel,
+        anthropicVersion: t.anthropicVersion,
         url: t.url,
         headers: mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family),
         providerMaxOutputTokens: t.providerMaxOutputTokens,
@@ -400,6 +407,7 @@ export class ModelService {
       const target: SendTarget = {
         thinkingParser: this.def.thinkingProcessing !== false && opts.thinkingProcessing !== false ? step.thinkingParser : undefined,
         upstreamModel: t.upstreamModel,
+        anthropicVersion: t.anthropicVersion,
         url: t.url,
         headers: mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family),
         providerMaxOutputTokens: t.providerMaxOutputTokens,

@@ -247,7 +247,8 @@ export async function runSteps<T>(
         res = await attempt(step, i);
       } catch (e) {
         const { kind, message } = classifyError(e);
-        res = { ok: false, status: 0, kind, message };
+        const conversion = e instanceof Error && e.name === "FormatConversionError";
+        res = { ok: false, status: conversion ? 400 : 0, kind, message, ...(conversion ? { retryable: false } : {}) };
       }
       const latencyMs = Date.now() - start;
 

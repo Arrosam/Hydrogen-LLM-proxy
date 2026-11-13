@@ -164,7 +164,7 @@ export async function runHostedTools(
       results.push(canonicalResult);
       // Keep each completed receipt before the next call/event can fail. A
       // partial batch must never become unanswered work on another attempt.
-      if (!resultTurn) { resultTurn = { role: "user", content: results }; history.push(resultTurn); }
+      if (!resultTurn) { resultTurn = { role: "user", content: results, ...(request.family === "anthropic" ? { anthropic: true } : {}) }; history.push(resultTurn); }
       receipts.push({ call: structuredClone(call), result: canonicalResult, entry: matched.get(call.name)! });
       if (round === 0 && options.onPendingToolExecution) {
         const recorded = await options.onPendingToolExecution(call, canonicalResult);
@@ -292,12 +292,12 @@ export async function runHostedTools(
       value = invoked.result.value;
     }
     usage = addUsage(usage, value.response.usage);
-    const empty = missingAnswerReason(value.response.content, value.response.stopReason);
+    const empty = missingAnswerReason(value.response.content, value.response.stopReason, request.family === "anthropic" && request.params.maxTokens === 0);
     if (empty) fail(empty);
     const childReceipts = value.hostedToolReceipts ?? [];
     receipts.push(...childReceipts);
     for (const receipt of retainServerToolReceipts(history, childReceipts)) owned.set(receipt.entry.emittedName, receipt.entry);
-    history.push({ role: "assistant", content: value.response.content });
+    history.push({ role: "assistant", content: value.response.content, ...(value.family === "anthropic" ? { anthropic: true } : {}) });
     const requested = value.response.content.filter((p): p is ToolUsePart => p.type === "tool_use");
     runtime = value.serverTools ?? prepared;
     matched = runtime.matched;

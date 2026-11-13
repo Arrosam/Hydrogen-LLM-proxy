@@ -448,9 +448,18 @@ function resultMatchesCall(result: ToolResultPart, call: ToolUsePart): boolean {
   return result.toolUseId === call.id && (call.hydrogenTool ? sameToolProvenance(result.hydrogenTool, call.hydrogenTool) : !result.hydrogenTool);
 }
 
+/** Public native history suppresses re-execution but never satisfies a private
+ * local instance, which requires its own authoritative, provenance-bound result. */
+function nativeResultReferences(part: ContentPart, id: string): boolean {
+  if (part.type === "server_tool_result") return !part.notExecuted && part.id === id;
+  if (part.type !== "opaque" || part.family !== "anthropic" || !part.value || typeof part.value !== "object" || Array.isArray(part.value)) return false;
+  const native = part.value as Record<string, unknown>;
+  return typeof native.type === "string" && native.type.endsWith("_result") && native.tool_use_id === id;
+}
+
 function callAnswered(history: Message[], call: ToolUsePart): boolean {
   return history.some(message => message.content.some(part => part.type === "tool_result" ? resultMatchesCall(part, call)
-    : part.type === "server_tool_result" && !call.hydrogenTool && !part.notExecuted && part.id === call.id));
+    : !call.hydrogenTool && nativeResultReferences(part, call.id)));
 }
 
 /** Private instances still needing their authoritative result. Parent loops
@@ -480,13 +489,38 @@ export function retainServerToolReceipts(history: Message[], receipts: readonly 
   return retained;
 }
 
+/** A stateless pause may return as opaque native history. Only a declaration
+ * selected by this round's prepared binding can make a direct call executable;
+ * provider/toolset provenance and completed native history remain protocol data. */
+function pendingNativeCall(part: ContentPart, history: Message[], declared: Map<string, HostedServerTool>): ToolUsePart | undefined {
+  if (part.type !== "opaque" || part.family !== "anthropic" || !part.value || typeof part.value !== "object" || Array.isArray(part.value)) return undefined;
+  const value = part.value as Record<string, unknown>;
+  if (value.type !== "server_tool_use" || typeof value.id !== "string" || !value.id || typeof value.name !== "string" || !declared.has(value.name)
+    || !value.input || typeof value.input !== "object" || Array.isArray(value.input) || Object.hasOwn(value, "toolset_name")) return undefined;
+  if (Object.hasOwn(value, "caller")) {
+    const caller = value.caller;
+    if (!caller || typeof caller !== "object" || Array.isArray(caller) || (caller as Record<string, unknown>).type !== "direct") return undefined;
+  }
+  const id = value.id;
+  const completed = history.some(message => message.content.some(result => result.type === "tool_result"
+    ? result.toolUseId === id : nativeResultReferences(result, id)));
+  // A public result can suppress execution, never establish a local receipt.
+  if (completed) return undefined;
+  return { type: "tool_use", id, name: value.name, input: value.input, serverTool: true };
+}
+
 /** Reconstruct an already-authorized pending call from its saved exact identity.
  * A wire-level server_tool_use without private provenance still requires a
  * declaration in the current prepared map. */
 export function pendingServerTools(history: Message[], availability: ServerToolAvailability, prepared: ServerToolRuntime, family: Family = "openai_responses", nested = false): HostedServerTools {
   const matched: HostedServerTools = new Map(prepared.matched);
   const declared = declaredServerTools(prepared.matched);
-  for (const message of history) for (const part of message.content) {
+  for (const message of history) for (let index = 0; index < message.content.length; index++) {
+    let part = message.content[index]!;
+    if (message.role === "assistant") {
+      const pending = pendingNativeCall(part, history, declared);
+      if (pending) message.content[index] = part = pending;
+    }
     if (part.type !== "tool_use" || part.serverTool !== true) continue;
     const saved = part.hydrogenTool;
     // A legacy/provider-native completed round trip must not become pending
