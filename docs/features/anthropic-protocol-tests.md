@@ -201,6 +201,14 @@ Second review-derived use cases, still implementation-blind:
 | TC-42 | UC8,UC10 / AC8,AC10 | requireAnswer recognizes actionable initial text_start.part and full content_part text/tool/native call; blanks and reasoning alone remain errors. | State Transition | Pass |
 | TC-43 | UC3,UC6 / AC3,AC6 | Full-history stage, persistence and hosted response appends preserve native provenance and exact signed block order/boundaries. Public wire equivalence is primary; current canonical origin flag must not be discarded on copies. | State Transition | Pass |
 
+### Completed native history no-replay addendum
+
+Use case: a completed provider-native call/result pair in client history must not execute a local adapter merely because its declaration and a matching operator binding exist now. Completion is suppression evidence only; raw provider protocol alone is not local execution authority. Parent requested this tests-first follow-up before changing completed-call suppression. Author used only public format/executor APIs and existing mocked-transport harness contracts.
+
+| TC No. | UC / AC | Conditions and expected behavior | Technique | Status |
+|---|---|---|---|---|
+| TC-44 | UC6 / AC6,AC10 | Native server_tool_use with absent caller + matching code_execution_tool_result object + explicit declaration/binding: adapter side-effect counter stays zero; model may continue once; canonical input unchanged. Pending programmatic/toolset calls and no-declaration controls also stay non-executable. | Decision Table, State Transition | Not Run |
+
 Authorized legacy-assertion correction: old tests expecting OpenAI `response_format: {type: json_object}` to become a plain system instruction contradict the approved no-silent-semantic-loss rule. Official structured-output docs describe constrained schema decoding, not merely prompt text. A prompt to produce JSON is not an equivalent enforced JSON-object mode. Parent authorized changing only those two obsolete prompt-instruction expectations to explicit FormatConversionError, with no unrelated assertion weakening. Native JSON-schema mapping tests remain unchanged.
 
 Second authorized legacy-assertion correction: the old paused provider-call test inspected only canonical `content[0].id`, not protocol output. The approved native protocol/provenance policy and pinned server_tool_use schema permit retaining raw provider content as required family-scoped opaque data, not a locally executable tool. Its Anthropic assertion now checks required opaque family plus raw server_tool_use type/id/name/input and absence of local hydrogenTool authority. Stream completeness and pause_turn lifecycle assertions, the non-Anthropic ID check, and all independent native fidelity assertions remain unchanged. This is a canonical representation update, not weaker lifecycle or execution safety.
