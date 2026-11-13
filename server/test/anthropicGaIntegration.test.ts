@@ -244,6 +244,10 @@ describe("Decision Table UC1/UC2: independent ingress and configured egress vers
     });
   }
 
+  it.each(["temperature", "top_p", "top_k"])("Decision Table TC-45: legacy ingress cannot silently drop null %s while targeting latest", async key => {
+    await assertInvalid({ [key]: null }, new RegExp(key), { "anthropic-version": GA.legacy }, SERVICES.latest);
+  });
+
   const legacyOnly: Array<{ label: string; extra: Wire; error: RegExp }> = [
     { label: "temperature default", extra: { temperature: 1 }, error: /temperature/i },
     { label: "top_p default", extra: { top_p: 0.99 }, error: /top_p/i },
