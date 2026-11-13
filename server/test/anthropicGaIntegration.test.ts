@@ -19,7 +19,7 @@ let secret: string;
 let dataDir: string;
 let replyMessage: Wire;
 const seen: Array<{ body: Wire; headers: Wire }> = [];
-const SERVICES = Object.freeze({ native: GA.service, reliable: "ga-reliable", legacy: "ga-pinned-legacy", latest: "ga-pinned-latest", chat: "ga-cross-chat", responses: "ga-cross-responses" });
+const SERVICES = Object.freeze({ native: GA.service, reliable: "ga-reliable", legacy: "ga-configured-legacy", latest: "ga-configured-latest", fallback: "ga-version-fallback", chat: "ga-cross-chat", responses: "ga-cross-responses" });
 
 beforeAll(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "hydrogen-anthropic-ga-"));
@@ -54,9 +54,15 @@ beforeAll(async () => {
   c = await boot();
   const model = c.models.create({ name: GA.model });
   const providers = [
-    { name: "ga-provider", type: "anthropic" },
-    { name: "ga-legacy-provider", type: "anthropic", extraHeaders: { "anthropic-version": GA.legacy } },
-    { name: "ga-latest-provider", type: "anthropic", extraHeaders: { "Anthropic-Version": GA.latest } },
+    // User decision: client parsing and configured upstream format are independent.
+    // Explicit configuration avoids inferring an unresolved default from the code.
+    { name: "ga-provider", type: "anthropic", anthropicVersion: GA.latest },
+    { name: "ga-legacy-provider", type: "anthropic", anthropicVersion: GA.legacy },
+    { name: "ga-latest-provider", type: "anthropic", anthropicVersion: GA.latest },
+    { name: "ga-unset-provider", type: "anthropic" },
+    { name: "ga-null-provider", type: "anthropic", anthropicVersion: null },
+    { name: "ga-typed-legacy-provider", type: "anthropic", anthropicVersion: GA.legacy, extraHeaders: { "Anthropic-Version": GA.latest } },
+    { name: "ga-typed-latest-provider", type: "anthropic", anthropicVersion: GA.latest, extraHeaders: { "anthropic-version": GA.legacy } },
     { name: "ga-chat-provider", type: "openai_completion" },
     { name: "ga-responses-provider", type: "openai_responses" },
   ];
@@ -66,17 +72,33 @@ beforeAll(async () => {
     // version-driven, not accidentally the modern model's separate restriction.
     c.mappings.create({ modelId: model.id, providerId: created.id, upstreamModel: "claude-sonnet-4-5-20250929" });
   }
+  for (const [label, version] of [["legacy", GA.legacy], ["latest", GA.latest], ["unset", undefined], ["null", null]] as const) {
+    const created = c.providers.create({ name: `ga-alt-${label}-provider`, type: "openai_completion", baseUrl,
+      apiKey: GA.providerKey, anthropicVersion: version === GA.legacy ? GA.latest : GA.legacy,
+      extraHeaders: { "Anthropic-Version": version === GA.legacy ? GA.latest : GA.legacy },
+      altEndpoints: [{ type: "anthropic", baseUrl, ...(version !== undefined ? { anthropicVersion: version } : {}) }],
+    });
+    c.mappings.create({ modelId: model.id, providerId: created.id, upstreamModel: "claude-sonnet-4-5-20250929", families: ["anthropic"] });
+    c.services.create({ name: `ga-alt-${label}`, definition: { timeoutMs: GA.timeoutMs, steps: [{ model: GA.model, provider: `ga-alt-${label}-provider` }] } });
+  }
   const services = [
     { name: SERVICES.native, provider: "ga-provider" },
     { name: SERVICES.reliable, provider: "ga-provider", reliableStreaming: true },
     { name: SERVICES.legacy, provider: "ga-legacy-provider" },
     { name: SERVICES.latest, provider: "ga-latest-provider" },
+    { name: "ga-upstream-unset", provider: "ga-unset-provider" },
+    { name: "ga-upstream-null", provider: "ga-null-provider" },
+    { name: "ga-typed-legacy", provider: "ga-typed-legacy-provider" },
+    { name: "ga-typed-latest", provider: "ga-typed-latest-provider" },
     { name: SERVICES.chat, provider: "ga-chat-provider" },
     { name: SERVICES.responses, provider: "ga-responses-provider" },
   ];
   for (const service of services) c.services.create({ name: service.name, definition: {
     timeoutMs: GA.timeoutMs, ...(service.reliableStreaming ? { reliableStreaming: true } : {}),
     steps: [{ model: GA.model, provider: service.provider }],
+  } });
+  c.services.create({ name: SERVICES.fallback, definition: { timeoutMs: GA.timeoutMs,
+    steps: [{ model: GA.model, provider: "ga-latest-provider" }, { model: GA.model, provider: "ga-legacy-provider" }],
   } });
   secret = c.tokens.create({ name: "ga-client" }).secret;
   app = await buildApp(c);
@@ -150,7 +172,7 @@ describe("Decision Table R1–R5 UC2: migration rejection is explicit and versio
     await assertInvalid(extra, new RegExp(Object.keys(extra)[0]));
   });
   it.each(sampling)("legacy forwards the original sampling value: %j", async extra => {
-    const response = await post(extra, { "anthropic-version": GA.legacy });
+    const response = await post(extra, { "anthropic-version": GA.legacy }, SERVICES.legacy);
     expect(response.statusCode).toBe(200);
     expect(seen).toHaveLength(1);
     expect(seen[0].body).toMatchObject(extra);
@@ -161,7 +183,7 @@ describe("Decision Table R1–R5 UC2: migration rejection is explicit and versio
   });
   it("keeps legacy direct assistant document compatibility", async () => {
     const messages = [{ role: "user", content: [{ type: "text", text: "Read" }] }, { role: "assistant", content: [textDocument] }];
-    const response = await post({ messages }, { "anthropic-version": GA.legacy });
+    const response = await post({ messages }, { "anthropic-version": GA.legacy }, SERVICES.legacy);
     expect(response.statusCode).toBe(200);
     expect(seen[0].body.messages).toEqual(messages);
   });
@@ -180,7 +202,7 @@ describe("Decision Table R1–R5 UC2: migration rejection is explicit and versio
     it(`legacy keeps a nonempty user citation (${nested ? "search_result" : "direct"})`, async () => {
       const text = { type: "text", text: "Legacy cited user content", citations: [citations[0]] };
       const block = nested ? { ...searchResult, content: [text] } : text;
-      expect((await post({ messages: [{ role: "user", content: [block] }] }, { "anthropic-version": GA.legacy })).statusCode).toBe(200);
+      expect((await post({ messages: [{ role: "user", content: [block] }] }, { "anthropic-version": GA.legacy }, SERVICES.legacy)).statusCode).toBe(200);
     });
   }
 
@@ -196,6 +218,112 @@ describe("Decision Table R1–R5 UC2: migration rejection is explicit and versio
     const response = await post({ messages });
     expect(response.statusCode).toBe(200);
     expect(seen[0].body.messages).toEqual(messages);
+  });
+});
+
+describe("Decision Table UC1/UC2: independent ingress and configured egress version formats", () => {
+  const matrix = [
+    { ingress: GA.legacy, egress: GA.legacy, model: SERVICES.legacy },
+    { ingress: GA.legacy, egress: GA.latest, model: SERVICES.latest },
+    { ingress: GA.latest, egress: GA.legacy, model: SERVICES.legacy },
+    { ingress: GA.latest, egress: GA.latest, model: SERVICES.latest },
+  ];
+  for (const stream of [false, true]) {
+    it.each(matrix)(`converts shared syntax $ingress -> $egress while configured header stays fixed (stream=${stream})`, async ({ ingress, egress, model }) => {
+      const messages = [{ role: "user", content: [{ type: "text", text: "Shared format request 你好🙂" }] }];
+      const response = await post({ messages, stream }, { "anthropic-version": ingress }, model);
+      expect(response.statusCode).toBe(200);
+      expect(seen).toHaveLength(1);
+      expect(seen[0].headers["anthropic-version"]).toBe(egress);
+      expect(seen[0].body.messages).toEqual(messages);
+      expect(seen[0].body).not.toHaveProperty("anthropicVersion");
+      const body = stream ? await parsedStream(response.payload) : response.json();
+      expect(body.content).toEqual(replyMessage.content);
+    });
+  }
+
+  const legacyOnly: Array<{ label: string; extra: Wire; error: RegExp }> = [
+    { label: "temperature default", extra: { temperature: 1 }, error: /temperature/i },
+    { label: "top_p default", extra: { top_p: 0.99 }, error: /top_p/i },
+    { label: "top_k", extra: { top_k: 1 }, error: /top_k/i },
+    { label: "assistant-direct document", extra: { messages: [{ role: "assistant", content: [textDocument] }] }, error: /document|assistant/i },
+    { label: "user-text citations", extra: { messages: [{ role: "user", content: [{ type: "text", text: "Legacy citation", citations: [citations[0]] }] }] }, error: /citation/i },
+    { label: "search-result text citations", extra: { messages: [{ role: "user", content: [{ ...searchResult, content: [{ type: "text", text: "Legacy citation", citations: [citations[0]] }] }] }] }, error: /citation/i },
+  ];
+
+  it.each(legacyOnly)("latest ingress rejects $label even when upstream is configured legacy", async ({ extra, error }) => {
+    await assertInvalid(extra, error, { "anthropic-version": GA.latest }, SERVICES.legacy);
+  });
+
+  it.each(legacyOnly)("legacy ingress cannot silently discard $label when converting to configured latest", async ({ extra, error }) => {
+    await assertInvalid(extra, error, { "anthropic-version": GA.legacy }, SERVICES.latest);
+  });
+
+  it.each(legacyOnly)("legacy-to-legacy still preserves $label", async ({ extra }) => {
+    const response = await post(extra, { "anthropic-version": GA.legacy }, SERVICES.legacy);
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(GA.legacy);
+    expect(seen[0].body).toMatchObject(extra);
+  });
+
+  it("normal fallback may retain legacy sampling after latest conversion rejects without dispatch", async () => {
+    const extra = { temperature: 0.25, top_p: 0.75, top_k: 5 };
+    const response = await post(extra, { "anthropic-version": GA.legacy }, SERVICES.fallback);
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(GA.legacy);
+    expect(seen[0].body).toMatchObject(extra);
+  });
+
+  it("fallback cannot bypass latest ingress validation using a legacy provider", async () => {
+    await assertInvalid({ temperature: 1 }, /temperature/i, { "anthropic-version": GA.latest }, SERVICES.fallback);
+  });
+
+  it("EP UC1: rejects an unknown supplied ingress version instead of guessing from provider", async () => {
+    await assertInvalid({}, /version/i, { "anthropic-version": "2025-01-01" }, SERVICES.latest);
+  });
+
+  it.each(["ga-upstream-unset", "ga-upstream-null"])("defaults omitted/null upstream config to legacy independently of latest ingress: %s", async model => {
+    const response = await post({}, { "anthropic-version": GA.latest }, model);
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(GA.legacy);
+  });
+
+  it("missing ingress header parses legacy and retains sampling for default legacy upstream", async () => {
+    const extra = { temperature: 0.25 };
+    const response = await app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: `Bearer ${secret}` }, payload: request({ model: "ga-upstream-unset", ...extra }) });
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(GA.legacy);
+    expect(seen[0].body).toMatchObject(extra);
+  });
+
+  it("missing ingress header still converts a shared request to configured latest", async () => {
+    const response = await app.inject({ method: "POST", url: "/v1/messages", headers: { authorization: `Bearer ${secret}` }, payload: request({ model: SERVICES.latest }) });
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(GA.latest);
+  });
+
+  it.each([
+    { model: "ga-typed-legacy", version: GA.legacy }, { model: "ga-typed-latest", version: GA.latest },
+  ])("typed provider version is authoritative over contradictory raw extraHeaders: $version", async ({ model, version }) => {
+    const response = await post({}, { "anthropic-version": version === GA.legacy ? GA.latest : GA.legacy }, model);
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(version);
+  });
+
+  it.each([
+    { label: "legacy", version: GA.legacy }, { label: "latest", version: GA.latest },
+    { label: "unset", version: GA.legacy }, { label: "null", version: GA.legacy },
+  ])("alternate endpoint uses its own $label version/default rather than primary config or extraHeaders", async ({ label, version }) => {
+    const response = await post({}, { "anthropic-version": version === GA.legacy ? GA.latest : GA.legacy }, `ga-alt-${label}`);
+    expect(response.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["anthropic-version"]).toBe(version);
   });
 });
 

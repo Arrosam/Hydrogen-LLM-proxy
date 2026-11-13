@@ -12,6 +12,18 @@
 - **Runtime:** Node 22 >=22.12 required. Parent owns isolated runtime/dependency bootstrap; no install or execution during initial authoring. GraphFlow MCP and CLI unavailable; explicit plan and targeted test-only reads used instead. No GraphFlow run descriptor was opened.
 - **Rollback:** remove the new independent test files/plan only if feature rollback is authorized; do not weaken existing tests or assertions to obtain green.
 
+## Authorized version-format decision (second tests-only change)
+
+After initial tests-only commit `25aed3bf1e1995245c5cfea9a49ffc3f03374e68`, the user explicitly replaced the proposed single effective-version precedence rule: **each Anthropic version is a distinct ingress/egress request format.** The client header selects ingress parsing only. The operator's provider/endpoint version setting independently selects conversion and the emitted upstream header; the client header must never mutate that setting. The parent communicated this authorization on 2026-11-13 before production implementation/test execution. This decision, not production evidence, authorizes changing only the earlier header-dependent assumptions.
+
+- Latest ingress rejects removed sampling and invalid latest message structures even when the configured upstream is legacy.
+- Legacy ingress may accept legacy syntax, but conversion to configured latest must explicitly reject removed sampling/direct assistant documents/user nonempty citations rather than strip or rewrite semantics.
+- Legacy-to-legacy keeps original semantics. Compatible requests convert in all four version directions, and egress always uses its configured version.
+- Normal service fallback may attempt a legacy provider after the latest target rejects conversion; only the legacy provider receives the unchanged legacy request.
+- Final user approval: public provider/alternate endpoint config `anthropicVersion` accepts `2023-06-01`, `2026-10-21`, null or omission. Missing ingress headers and omitted/null upstream versions independently default to legacy `2023-06-01` (new and existing configurations). Unknown supplied ingress versions reject. Typed upstream configuration is authoritative over contradictory raw `extraHeaders` version headers. Each alternate endpoint uses its own version/default rather than inheriting primary configuration.
+- Source ingress errors and explicit unsupported-request conversion exhaustion return HTTP 400. `FormatConversionError` is eligible for normal compatible service fallback; no silent field loss/defaulting.
+- Assertion freeze exception is limited to this explicit user decision and already-reported official-schema corrections. All unrelated assertions remain unchanged.
+
 ## Official source ledger
 
 Fetched by the test author on 2026-11-13 (Pacific/Auckland). Prose is current documentation; exact wire schemas are pinned to Python SDK **v2.8.0**, not mutable main.
@@ -51,7 +63,7 @@ These are user goals, not cases inferred from code.
 
 | UC | Actor and goal | Success and alternate outcomes | Sources |
 |---|---|---|---|
-| UC1 | Existing or modern client selects its Messages contract and authenticates to Hydrogen | Legacy remains available; supported explicit version and operator pin follow the product precedence decision. Both Bearer and x-api-key authenticate; neither client credential reaches provider; client cannot choose provider workspace/profile | S1,S2; approved Hydrogen boundary |
+| UC1 | Existing or modern client selects its Messages contract and authenticates to Hydrogen | Client header selects ingress format only; operator provider/endpoint version independently selects egress/conversion/header. Legacy remains available. Both Bearer and x-api-key authenticate; neither client credential reaches provider; client cannot choose provider workspace/profile | S1,S2; approved Hydrogen boundary |
 | UC2 | Modern client discovers invalid legacy request semantics before execution | Latest rejects each removed sampling key, direct assistant document and nonempty user-text citations, including inside search_result; no silent strip. Empty user citations and assistant citations remain valid. Older contract retains compatibility | S1,S2 |
 | UC3 | Agent appends instructions/history without corrupting authority or thinking | Mid-conversation system stays system at same position; top-level system is not rewritten. Signed/omitted/redacted thinking and interleaved native/tool/text blocks replay exactly | S3–S5 |
 | UC4 | RAG client submits documents and receives auditable claims | Text/custom-content sources, context, titles, citation enablement and cache control survive. All five citation types remain attached to correct separate text blocks in JSON and streaming | S6,S10,S17,S20 |
@@ -64,7 +76,7 @@ These are user goals, not cases inferred from code.
 
 ## Observable acceptance criteria
 
-- **AC1 / UC1:** support legacy/latest with explicit effective-version policy and isolate trusted upstream auth/attribution from client auth.
+- **AC1 / UC1:** treat client ingress and configured provider/endpoint egress versions as independent formats; never let the client header alter upstream configuration; isolate trusted upstream auth/attribution from client auth.
 - **AC2 / UC2:** version-gated rejection is explicit HTTP 400, identifies invalid parameter/structure and makes no upstream request.
 - **AC3 / UC3:** system role/order and assistant content structure exact on same-family parse/render; cross-family conversion must retain system authority/order, or reject if not faithfully representable.
 - **AC4 / UC4:** documents, citation variants and block boundaries survive buffered parse/render, fabricate/collect and native stream parse/serialize.
@@ -77,15 +89,17 @@ These are user goals, not cases inferred from code.
 
 ## Decision tables
 
-### Version and request validation (effective version supplied by UC1)
+### Version and request validation (independent ingress and egress)
 
-| Rule | Effective version | Removed sampling key present | Direct assistant document or user nonempty citations | Action |
+| Rule | Client ingress version | Configured upstream version | Removed sampling key or latest-invalid message structure | Action |
 |---|---|---|---|---|
-| R1 | 2023-06-01 | yes | no | retain sampling and execute legacy |
-| R2 | 2026-10-21 | yes, even default | — | 400; no upstream call |
-| R3 | 2026-10-21 | no | yes | 400; no upstream call |
-| R4 | either | no | no (including nested native tool document / assistant citations / empty user citations) | execute and preserve content |
-| R5 | 2023-06-01 | no | yes | preserve legacy compatibility |
+| R1 | 2023-06-01 | 2023-06-01 | present | retain legacy semantics and execute with legacy egress header |
+| R2 | 2026-10-21 | either | removed sampling present, even default | ingress 400; no upstream call |
+| R3 | 2026-10-21 | either | direct assistant document / user nonempty citations | ingress 400; no upstream call |
+| R4 | either | either | absent (including nested native document / assistant citations / empty user citations) | preserve shared semantics; header always configured egress version |
+| R5 | 2023-06-01 | 2026-10-21 | present | explicit format-conversion rejection before dispatch; no silent strip |
+| R14 | legacy, then latest provider conversion rejects | fallback legacy provider | legacy-only semantics present | normal fallback may send unchanged request only to legacy provider |
+| R15 | latest | legacy provider | latest-invalid input | ingress rejection cannot be bypassed through a permissive target |
 
 ### Zero-token prewarm
 
@@ -105,7 +119,7 @@ These are user goals, not cases inferred from code.
 | R12 | native caller/toolset, deferred/eager tools, between_tools, nested native result | no faithful mapping | explicit unsupported rejection, never silently discard |
 | R13 | positioned system text | positioned system/developer message possible | keep authority and relative order; never user or hoisted instructions |
 
-Version header precedence table is deliberately pending the parent's product decision. The proposed compatibility default is 2023-06-01; no assertion will be inferred from silence.
+There is no client/provider header precedence ladder: ingress and egress are independent. Final defaults are legacy on both boundaries. Unknown supplied ingress versions reject. Typed provider/alternate-endpoint version configuration controls the emitted header, overriding raw extraHeaders case-insensitively. Alternate endpoints default independently to legacy.
 
 ## State transitions
 
@@ -129,7 +143,7 @@ Parameterized rows expand to one assertion-bearing test per member. Invalid clas
 
 | TC No. | TC Name | Details | Techniques Used | AC Covered | Expected Behaviour | Status |
 |---|---|---|---|---|---|---|
-| TC-01 | Select effective version | no header, explicit legacy/latest, provider pin conflicts | Decision Table | AC1 | Product-policy winner on wire and validation | Not Run |
+| TC-01 | Convert independent versions | explicit legacy/latest ingress × configured legacy/latest egress, JSON/SSE and fallback | Decision Table (R1–R5,R14,R15) | AC1,AC2 | ingress validates own format; configured egress controls conversion/header only | Not Run |
 | TC-02 | Authenticate both client forms | Bearer and x-api-key independently; incorrect/missing token | EP | AC1 | authorized forms succeed; wrong/missing fail before provider | Not Run |
 | TC-03 | Isolate trusted headers | client workspace/profile and credentials with synthetic provider key | EP | AC1 | no client key/profile/workspace reaches upstream | Not Run |
 | TC-04 | Reject removed keys | latest; temperature 0/1, top_p 0.99/1, top_k 0/1 individually | Decision Table (R2) | AC2 | 400 names key; no upstream | Not Run |
@@ -158,6 +172,12 @@ Parameterized rows expand to one assertion-bearing test per member. Invalid clas
 | TC-27 | Handle damaged/cancelled stream | truncated EOF/error/malformed tool fragments/consumer return | State Transition | AC10 | fail/incomplete, resources close, no fake valid tool | Not Run |
 | TC-28 | Reject non-null thread | string and object thread; null absence class | EP | AC1 | explicit unsupported non-null rejection; null harmless | Not Run |
 | TC-29 | Exercise full public path | loopback upstream through real app JSON/live SSE/reliable SSE and continuation | State Transition | AC3–AC9 | semantic fixtures survive actual routing/transport | Not Run |
+| TC-30 | Convert shared version syntax | legacy/latest ingress × configured legacy/latest egress, buffered/SSE | Decision Table (R4) | AC1,AC2 | all four paths preserve shared request; only configured egress version emitted | Not Run |
+| TC-31 | Reject unsafe legacy upgrade | each removed sampling key/direct assistant document/user text citations/search_result citations, legacy ingress to latest egress | Decision Table (R5) | AC1,AC2 | explicit conversion rejection before any provider dispatch | Not Run |
+| TC-32 | Prevent permissive-target bypass | latest-invalid input to configured legacy target | Decision Table (R15) | AC1,AC2 | ingress validates latest and rejects even though destination accepts legacy | Not Run |
+| TC-33 | Preserve semantics across fallback | legacy sampling, latest step then legacy step; latest ingress negative pair | State Transition | AC1,AC2 | latest conversion does not dispatch or strip; legacy fallback alone gets original values; latest-invalid ingress never invokes fallback | Not Run |
+| TC-34 | Default independent versions | missing ingress; omitted/null provider; new/existing-compatible config | Decision Table | AC1,AC2 | each unset boundary defaults legacy; missing client header never chooses latest upstream | Not Run |
+| TC-35 | Use typed upstream version | contradictory mixed-case extraHeaders; provider and each alternate endpoint | Decision Table | AC1 | typed endpoint version/default wins over raw headers and primary version; client cannot override | Not Run |
 
 ## Execution and evidence log
 
