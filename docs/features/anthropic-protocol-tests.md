@@ -137,47 +137,62 @@ There is no client/provider header precedence ladder: ingress and egress are ind
 | any open state | upstream error / EOF without terminal / invalid JSON tool input | fail or incomplete, never fabricated empty valid tool |
 | any open state | consumer return/cancel | source finally executes; no complete answer |
 
-## Bounded case catalogue (all initially Not Run)
+## Bounded case catalogue (latest automated execution: Pass)
+
+The initial authoring state was Not Run. Current statuses reflect the frozen 231-case automated run only; broader manual/regression/release acceptance remains separate below.
 
 Parameterized rows expand to one assertion-bearing test per member. Invalid classes are isolated, so one rejection cannot mask another. Cases use ONLY the four requested techniques.
 
 | TC No. | TC Name | Details | Techniques Used | AC Covered | Expected Behaviour | Status |
 |---|---|---|---|---|---|---|
-| TC-01 | Convert independent versions | explicit legacy/latest ingress × configured legacy/latest egress, JSON/SSE and fallback | Decision Table (R1–R5,R14,R15) | AC1,AC2 | ingress validates own format; configured egress controls conversion/header only | Not Run |
-| TC-02 | Authenticate both client forms | Bearer and x-api-key independently; incorrect/missing token | EP | AC1 | authorized forms succeed; wrong/missing fail before provider | Not Run |
-| TC-03 | Isolate trusted headers | client workspace/profile and credentials with synthetic provider key | EP | AC1 | no client key/profile/workspace reaches upstream | Not Run |
-| TC-04 | Reject removed keys | latest; temperature 0/1, top_p 0.99/1, top_k 0/1 individually | Decision Table (R2) | AC2 | 400 names key; no upstream | Not Run |
-| TC-05 | Retain legacy sampling | explicit legacy, each removed-latest key | Decision Table (R1) | AC2 | value retained upstream | Not Run |
-| TC-06 | Gate assistant document | direct document latest vs legacy; nested web-fetch document valid | Decision Table (R3–R5) | AC2 | latest direct rejected; compatible/nested preserved | Not Run |
-| TC-07 | Gate user citations | direct/search_result nonempty vs empty; assistant citation | BVA | AC2 | length 0 valid, length 1 user latest invalid, assistant valid | Not Run |
-| TC-08 | Preserve system instructions | top-level plus positioned system string/block after user | EP | AC3 | exact same-family role/order; other family authority/order or explicit rejection | Not Run |
-| TC-09 | Replay signed turn | text/thinking/redacted/tool/native blocks interleaved | State Transition | AC3,AC7 | exact order and signatures; no mutation | Not Run |
-| TC-10 | Preserve documents | source text/content string/content array; context/citations/cache | EP | AC4 | exact structure same-family | Not Run |
-| TC-11 | Preserve citation locations | char/page/content_block/web_search/search_result variants on distinct texts | EP | AC4 | no merge, pointers retained | Not Run |
-| TC-12 | Stream indexed citations | block-start citation and later citations_delta across several indices | State Transition | AC4 | citations remain bound to correct block | Not Run |
-| TC-13 | Preserve tool flags | each flag including explicit false, examples, custom type, caller enum | EP | AC5 | exact wire values | Not Run |
-| TC-14 | Preserve toolset member | browser/computer toolset declaration, tool_use and tool_result toolset_name | EP | AC5 | namespace/provenance never lost | Not Run |
-| TC-15 | Preserve nested results | document/search_result/tool_reference/browser_state content | EP | AC5 | original nested objects and order | Not Run |
-| TC-16 | Preserve native results | search array/error; fetch object/error; code execution and editor/tool-search objects | EP | AC6 | object-vs-array and provenance exact | Not Run |
-| TC-17 | Stream native server tools | server_tool_use JSON fragments + whole native result blocks | State Transition | AC6 | same payload/order after parse/serialize/collect | Not Run |
-| TC-18 | Preserve thinking modes | adaptive/enabled/disabled/between_tools, summarized/omitted | EP | AC7 | exact mode/display/budget; no invented configuration | Not Run |
-| TC-19 | Map structured output | format schema and effort together; high to other families | Decision Table (R11) | AC7 | same-family exact; destination schema and effort retained | Not Run |
-| TC-20 | Reject unfaithful conversion | native modes/provenance/results/tool flags into other families | Decision Table (R12) | AC5,AC7 | explicit rejection, no silent loss | Not Run |
-| TC-21 | Honor prewarm boundary | max_tokens -1/0/1; positive blank regression | BVA | AC8 | invalid/valid prewarm/normal answer domains distinct | Not Run |
-| TC-22 | Reject invalid prewarm | each incompatible flag separately | Decision Table (R8) | AC8 | 400 without provider call | Not Run |
-| TC-23 | Preserve response metadata | diagnostics null/pending/reason, container, stop_details, sequence, all known+future stop reasons | EP | AC9 | native values unchanged | Not Run |
-| TC-24 | Preserve usage details | cache creation TTLs, server counts, tier, geo, speed, thinking tokens | EP | AC9 | wire exact; inclusive prompt/output accounting | Not Run |
-| TC-25 | Accumulate cumulative usage | start detailed usage, final partial update, explicit zeros | State Transition | AC9 | omitted retained; updates replace not sum | Not Run |
-| TC-26 | Tolerate future events | ping/unknown between known events; UTF-8 byte splits | State Transition | AC4,AC10 | complete same valid message | Not Run |
-| TC-27 | Handle damaged/cancelled stream | truncated EOF/error/malformed tool fragments/consumer return | State Transition | AC10 | fail/incomplete, resources close, no fake valid tool | Not Run |
-| TC-28 | Reject non-null thread | string and object thread; null absence class | EP | AC1 | explicit unsupported non-null rejection; null harmless | Not Run |
-| TC-29 | Exercise full public path | loopback upstream through real app JSON/live SSE/reliable SSE and continuation | State Transition | AC3–AC9 | semantic fixtures survive actual routing/transport | Not Run |
-| TC-30 | Convert shared version syntax | legacy/latest ingress × configured legacy/latest egress, buffered/SSE | Decision Table (R4) | AC1,AC2 | all four paths preserve shared request; only configured egress version emitted | Not Run |
-| TC-31 | Reject unsafe legacy upgrade | each removed sampling key/direct assistant document/user text citations/search_result citations, legacy ingress to latest egress | Decision Table (R5) | AC1,AC2 | explicit conversion rejection before any provider dispatch | Not Run |
-| TC-32 | Prevent permissive-target bypass | latest-invalid input to configured legacy target | Decision Table (R15) | AC1,AC2 | ingress validates latest and rejects even though destination accepts legacy | Not Run |
-| TC-33 | Preserve semantics across fallback | legacy sampling, latest step then legacy step; latest ingress negative pair | State Transition | AC1,AC2 | latest conversion does not dispatch or strip; legacy fallback alone gets original values; latest-invalid ingress never invokes fallback | Not Run |
-| TC-34 | Default independent versions | missing ingress; omitted/null provider; new/existing-compatible config | Decision Table | AC1,AC2 | each unset boundary defaults legacy; missing client header never chooses latest upstream | Not Run |
-| TC-35 | Use typed upstream version | contradictory mixed-case extraHeaders; provider and each alternate endpoint | Decision Table | AC1 | typed endpoint version/default wins over raw headers and primary version; client cannot override | Not Run |
+| TC-01 | Convert independent versions | explicit legacy/latest ingress × configured legacy/latest egress, JSON/SSE and fallback | Decision Table (R1–R5,R14,R15) | AC1,AC2 | ingress validates own format; configured egress controls conversion/header only | Pass |
+| TC-02 | Authenticate both client forms | Bearer and x-api-key independently; incorrect/missing token | EP | AC1 | authorized forms succeed; wrong/missing fail before provider | Pass |
+| TC-03 | Isolate trusted headers | client workspace/profile and credentials with synthetic provider key | EP | AC1 | no client key/profile/workspace reaches upstream | Pass |
+| TC-04 | Reject removed keys | latest; temperature 0/1, top_p 0.99/1, top_k 0/1 individually | Decision Table (R2) | AC2 | 400 names key; no upstream | Pass |
+| TC-05 | Retain legacy sampling | explicit legacy, each removed-latest key | Decision Table (R1) | AC2 | value retained upstream | Pass |
+| TC-06 | Gate assistant document | direct document latest vs legacy; nested web-fetch document valid | Decision Table (R3–R5) | AC2 | latest direct rejected; compatible/nested preserved | Pass |
+| TC-07 | Gate user citations | direct/search_result nonempty vs empty; assistant citation | BVA | AC2 | length 0 valid, length 1 user latest invalid, assistant valid | Pass |
+| TC-08 | Preserve system instructions | top-level plus positioned system string/block after user | EP | AC3 | exact same-family role/order; other family authority/order or explicit rejection | Pass |
+| TC-09 | Replay signed turn | text/thinking/redacted/tool/native blocks interleaved | State Transition | AC3,AC7 | exact order and signatures; no mutation | Pass |
+| TC-10 | Preserve documents | source text/content string/content array; context/citations/cache | EP | AC4 | exact structure same-family | Pass |
+| TC-11 | Preserve citation locations | char/page/content_block/web_search/search_result variants on distinct texts | EP | AC4 | no merge, pointers retained | Pass |
+| TC-12 | Stream indexed citations | block-start citation and later citations_delta across several indices | State Transition | AC4 | citations remain bound to correct block | Pass |
+| TC-13 | Preserve tool flags | each flag including explicit false, examples, custom type, caller enum | EP | AC5 | exact wire values | Pass |
+| TC-14 | Preserve toolset member | browser/computer toolset declaration, tool_use and tool_result toolset_name | EP | AC5 | namespace/provenance never lost | Pass |
+| TC-15 | Preserve nested results | document/search_result/tool_reference/browser_state content | EP | AC5 | original nested objects and order | Pass |
+| TC-16 | Preserve native results | search array/error; fetch object/error; code execution and editor/tool-search objects | EP | AC6 | object-vs-array and provenance exact | Pass |
+| TC-17 | Stream native server tools | server_tool_use JSON fragments + whole native result blocks | State Transition | AC6 | same payload/order after parse/serialize/collect | Pass |
+| TC-18 | Preserve thinking modes | adaptive/enabled/disabled/between_tools, summarized/omitted | EP | AC7 | exact mode/display/budget; no invented configuration | Pass |
+| TC-19 | Map structured output | format schema and effort together; high to other families | Decision Table (R11) | AC7 | same-family exact; destination schema and effort retained | Pass |
+| TC-20 | Reject unfaithful conversion | native modes/provenance/results/tool flags into other families | Decision Table (R12) | AC5,AC7 | explicit rejection, no silent loss | Pass |
+| TC-21 | Honor prewarm boundary | max_tokens -1/0/1; positive blank regression | BVA | AC8 | invalid/valid prewarm/normal answer domains distinct | Pass |
+| TC-22 | Reject invalid prewarm | each incompatible flag separately | Decision Table (R8) | AC8 | 400 without provider call | Pass |
+| TC-23 | Preserve response metadata | diagnostics null/pending/reason, container, stop_details, sequence, all known+future stop reasons | EP | AC9 | native values unchanged | Pass |
+| TC-24 | Preserve usage details | cache creation TTLs, server counts, tier, geo, speed, thinking tokens | EP | AC9 | wire exact; inclusive prompt/output accounting | Pass |
+| TC-25 | Accumulate cumulative usage | start detailed usage, final partial update, explicit zeros | State Transition | AC9 | omitted retained; updates replace not sum | Pass |
+| TC-26 | Tolerate future events | ping/unknown between known events; UTF-8 byte splits | State Transition | AC4,AC10 | complete same valid message | Pass |
+| TC-27 | Handle damaged/cancelled stream | truncated EOF/error/malformed tool fragments/consumer return | State Transition | AC10 | fail/incomplete, resources close, no fake valid tool | Pass |
+| TC-28 | Reject non-null thread | string and object thread; null absence class | EP | AC1 | explicit unsupported non-null rejection; null harmless | Pass |
+| TC-29 | Exercise full public path | loopback upstream through real app JSON/live SSE/reliable SSE and continuation | State Transition | AC3–AC9 | semantic fixtures survive actual routing/transport | Pass |
+| TC-30 | Convert shared version syntax | legacy/latest ingress × configured legacy/latest egress, buffered/SSE | Decision Table (R4) | AC1,AC2 | all four paths preserve shared request; only configured egress version emitted | Pass |
+| TC-31 | Reject unsafe legacy upgrade | each removed sampling key/direct assistant document/user text citations/search_result citations, legacy ingress to latest egress | Decision Table (R5) | AC1,AC2 | explicit conversion rejection before any provider dispatch | Pass |
+| TC-32 | Prevent permissive-target bypass | latest-invalid input to configured legacy target | Decision Table (R15) | AC1,AC2 | ingress validates latest and rejects even though destination accepts legacy | Pass |
+| TC-33 | Preserve semantics across fallback | legacy sampling, latest step then legacy step; latest ingress negative pair | State Transition | AC1,AC2 | latest conversion does not dispatch or strip; legacy fallback alone gets original values; latest-invalid ingress never invokes fallback | Pass |
+| TC-34 | Default independent versions | missing ingress; omitted/null provider; new/existing-compatible config | Decision Table | AC1,AC2 | each unset boundary defaults legacy; missing client header never chooses latest upstream | Pass |
+| TC-35 | Use typed upstream version | contradictory mixed-case extraHeaders; provider and each alternate endpoint | Decision Table | AC1 | typed endpoint version/default wins over raw headers and primary version; client cannot override | Pass |
+
+## Review-derived tests-first addendum (production-blind)
+
+Parent requested additional coverage from independent production review before fixing the reported behaviors. Test author did not read implementation or its diffs. These extend, rather than weaken, existing UC/AC and the approved rule that cross-family conversion must not silently lose required semantics.
+
+| TC No. | UC / AC | Use case and expected behavior | Technique | Status |
+|---|---|---|---|---|
+| TC-36 | UC4–UC6 / AC4–AC6,AC10 | Direct live canonical events from Anthropic parseStream to Chat/Responses serialization must not complete successfully after silently dropping citation/native-result/caller/toolset semantics. Explicit FormatConversionError is acceptable for unrepresentable features; no success terminal after rejection. Plain text is the compatible control. | State Transition | Not Run |
+| TC-37 | UC5–UC7 / AC5,AC7 | Public canonical request/response construction with required foreign opaque payload targeting Anthropic rejects explicitly, rather than dropping it or emitting only neighboring text. Optional foreign opaque payload is not promoted into this required partition. | Decision Table | Not Run |
+| TC-38 | UC5,UC6 / AC5,AC6 | Same-family request native server_tool_use/result carries toolset_name even without caller; preserve all extension metadata. This is an explicit user preservation contract, not a claim that pinned server_tool_use schema names toolset_name. | EP | Not Run |
+| TC-39 | UC3–UC5 / AC3–AC5 | Rendering with cacheHint may add cache_control to a copied search_result/tool_reference wire block, never to canonical data or signed history. Rendering again with cacheHint off is not polluted by the earlier render. | State Transition | Not Run |
+
+The original 231 frozen cases completed green (98 format, 36 streaming, 97 integration) under Node 22.23.5/npm 10.9.9 before this addendum. No original assertions changed. Full root unit/integration regression is running separately; no system/manual/live-provider acceptance has been performed.
 
 ## Execution and evidence log
 
