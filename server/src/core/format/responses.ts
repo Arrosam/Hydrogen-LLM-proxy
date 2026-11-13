@@ -34,6 +34,7 @@ import {
   strOrUndef,
 } from "./wire";
 import { FormatConversionError } from "./errors";
+import { isAnthropicPrewarm } from "./anthropicVersion";
 import type { Usage } from "../ir/usage";
 import { decodeReasoning, encodeReasoning, encodeRedacted } from "./reasoningBridge";
 import { registerFormat } from "./registry";
@@ -403,7 +404,7 @@ export class OpenAIResponsesRequest extends Request {
   render(target: RenderTarget): Record<string, unknown> {
     assertToolFamily(this.tools, this.toolChoice, this.family);
     assertContentFamily(this.messages.flatMap(message => message.content), this.family);
-    if (this.anthropicVersion && this.params.maxTokens === 0) throw new FormatConversionError("Anthropic cache prewarming cannot be represented by Responses");
+    if (isAnthropicPrewarm(this)) throw new FormatConversionError("Anthropic cache prewarming cannot be represented by Responses");
     const input: Record<string, unknown>[] = [];
     // Stale (tool-less prior-turn) reasoning is shed; tool-call turns keep
     // theirs -- DeepSeek-family Responses upstreams 400 a thinking-mode tool

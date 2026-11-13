@@ -36,6 +36,7 @@ import {
   strOrUndef,
 } from "./wire";
 import { FormatConversionError } from "./errors";
+import { isAnthropicPrewarm } from "./anthropicVersion";
 import { registerFormat } from "./registry";
 import type { SendTarget, Transport } from "../upstream/transport";
 import type { RelayResult, SendResult } from "../upstream/outcome";
@@ -505,7 +506,7 @@ export class OpenAICompletionRequest extends Request {
   render(target: RenderTarget): Record<string, unknown> {
     assertToolFamily(this.tools, this.toolChoice, this.family);
     assertContentFamily(this.messages.flatMap(message => message.content), this.family);
-    if (this.anthropicVersion && this.params.maxTokens === 0) throw new FormatConversionError("Anthropic cache prewarming cannot be represented by Chat Completions");
+    if (isAnthropicPrewarm(this)) throw new FormatConversionError("Anthropic cache prewarming cannot be represented by Chat Completions");
     const messages: Record<string, unknown>[] = [];
     if (this.system) messages.push({ role: "system", content: this.system });
 

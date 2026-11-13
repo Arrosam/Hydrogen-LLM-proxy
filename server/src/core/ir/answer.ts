@@ -1,5 +1,7 @@
 import type { ContentPart, StopReason } from "./content";
 import type { StreamEvent } from "./stream";
+import type { Usage } from "./usage";
+import { isAnthropicPrewarm } from "../format/anthropicVersion";
 
 function missingAnswer(hasAnswer: boolean, hasThinking: boolean, stop: StopReason): string | undefined {
   if (hasAnswer || stop === "content_filter") return undefined;
@@ -16,12 +18,22 @@ function contentHasAnswer(part: ContentPart): boolean {
 }
 
 /** A tool-only response is actionable. Thinking alone is not a final answer. */
-export function missingAnswerReason(content: ContentPart[], stop: StopReason, prewarm = false): string | undefined {
-  if (prewarm && content.length === 0 && stop === "length") return undefined;
+export function missingAnswerReason(content: ContentPart[], stop: StopReason): string | undefined {
   return missingAnswer(
     content.some(contentHasAnswer),
     content.some(p => p.type === "reasoning"), stop,
   );
+}
+
+/** The single blank-answer rule with its one documented exception: a prewarm is
+ * answered with empty `content`, `stop_reason: "max_tokens"` (canonical
+ * "length") and zero billed output tokens. Anything else is judged normally. */
+export function missingAnswerFor(
+  request: Parameters<typeof isAnthropicPrewarm>[0],
+  reply: { content: ContentPart[]; stopReason: StopReason; usage: Usage },
+): string | undefined {
+  const prewarmed = isAnthropicPrewarm(request) && reply.content.length === 0 && reply.stopReason === "length" && reply.usage.completionTokens === 0;
+  return prewarmed ? undefined : missingAnswerReason(reply.content, reply.stopReason);
 }
 
 /** Validate after client shaping, preserving every upstream usage counter. */

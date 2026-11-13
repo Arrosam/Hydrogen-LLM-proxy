@@ -4,7 +4,7 @@ import type { ContentPart, Message, ToolResultPart, ToolUsePart } from "../core/
 import { collectStream, withoutReasoning, type StreamEvent } from "../core/ir/stream";
 import { addUsage, ZERO_USAGE, type Usage } from "../core/ir/usage";
 import type { Transport } from "../core/upstream/transport";
-import { missingAnswerReason } from "../core/ir/answer";
+import { missingAnswerFor } from "../core/ir/answer";
 import { failureMessage, failureStatus } from "../core/proxy/errors";
 import { callService, type ServiceCall } from "./serviceCall";
 import type { ModelService, InvokeOptions } from "./modelService";
@@ -292,7 +292,7 @@ export async function runHostedTools(
       value = invoked.result.value;
     }
     usage = addUsage(usage, value.response.usage);
-    const empty = missingAnswerReason(value.response.content, value.response.stopReason, request.family === "anthropic" && request.params.maxTokens === 0);
+    const empty = missingAnswerFor(request, value.response);
     if (empty) fail(empty);
     const childReceipts = value.hostedToolReceipts ?? [];
     receipts.push(...childReceipts);

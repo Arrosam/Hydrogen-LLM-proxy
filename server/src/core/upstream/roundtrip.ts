@@ -1,5 +1,5 @@
 import { providerFailure } from "./providerError";
-import { missingAnswerReason } from "../ir/answer";
+import { missingAnswerFor } from "../ir/answer";
 import { readBoundedBody, MAX_ERROR_BODY_BYTES } from "./body";
 import type { Request } from "../ir/request";
 import { buildResponse, parseResponse, parseStream } from "../format/registry";
@@ -52,7 +52,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
       // reasoning/tool parts, erasing evidence of an interrupted inline block.
       const { data, incomplete, failure, error } = await collectStream(decodeThinkingStream(parseStream(req.family, r.body), target.thinkingParser));
       if (failure || error) return { ok: false, status: failure?.status ?? 502, kind: "http", message: failure?.message ?? error!, retryable: failure?.retryable, usage: data.usage, sentBody };
-      const missing = missingAnswerReason(data.content, data.stopReason, req.family === "anthropic" && req.params.maxTokens === 0 && data.usage.completionTokens === 0);
+      const missing = missingAnswerFor(req, data);
       if (!incomplete && missing) return { ok: false, status: 502, kind: "http", message: missing, usage: data.usage, sentBody };
       // A truncated stream (no terminal event) is a failure, not a usage-less
       // "success" -- reported as 502 so a step's numeric 502 trigger matches it.
@@ -90,7 +90,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
       if (!(error instanceof UpstreamStreamError)) throw error;
       return { ok: false, status: 502, kind: "http", message: error.message, usage: response.usage, sentBody, retryable: false };
     }
-    const missing = missingAnswerReason(response.content, response.stopReason, req.family === "anthropic" && req.params.maxTokens === 0 && response.usage.completionTokens === 0);
+    const missing = missingAnswerFor(req, response);
     if (missing) return { ok: false, status: 502, kind: "http", message: missing, usage: response.usage, sentBody };
     return { ok: true, response, sentBody };
   }

@@ -7,6 +7,7 @@ import type { Container } from "../composition/container";
 import { buildRequest, parseRequest, serializeStream } from "../core/format/registry";
 import type { Family } from "../core/format/family";
 import { FormatConversionError } from "../core/format/errors";
+import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import type { SendResult } from "../core/upstream/outcome";
 import { MEDIA_FAMILIES, type ResolvedTarget } from "../catalog/catalog";
 import {
@@ -198,7 +199,7 @@ export async function benchRoutes(app: FastifyInstance, c: Container): Promise<v
 
     let request: CanonicalRequest;
     try {
-      request = parseRequest(ingress, body);
+      request = parseRequest(ingress, body, ingressAnthropicVersion(ingress, req.headers["anthropic-version"]));
     } catch (e) {
       return reply.code(400).send({ error: `body is not a valid ${ingress} request: ${(e as Error).message}` });
     }

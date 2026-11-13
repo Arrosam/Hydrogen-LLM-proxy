@@ -145,7 +145,10 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
     const selectedProxyId = proxyId !== undefined ? proxyId : stored?.proxyId ?? null;
     if (selectedProxyId !== null && !requireAdmin(req, reply, "test through an egress proxy")) return reply;
     const proxy = c.proxies.forProvider(selectedProxyId);
-    return discoverModels(c.transport, { type, baseUrl, anthropicVersion, apiKey: key, extraHeaders: extraHeaders ?? null, proxy });
+    // Same convention as the key and proxy: omitted on an existing provider means
+    // its stored version, while an explicit null still selects the legacy default.
+    const version = anthropicVersion !== undefined ? anthropicVersion : stored?.anthropicVersion ?? null;
+    return discoverModels(c.transport, { type, baseUrl, anthropicVersion: version, apiKey: key, extraHeaders: extraHeaders ?? null, proxy });
   });
 
   /** The stored list for one provider. */

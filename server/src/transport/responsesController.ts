@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { Family } from "../core/format/family";
 import { buildRequest, buildResponse, parseRequest } from "../core/format/registry";
-import { parseAnthropicVersion } from "../core/format/anthropicVersion";
+import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import { FormatConversionError } from "../core/format/errors";
 import type { Message } from "../core/ir/content";
 import type { RequestOverrides } from "../core/ir/params";
@@ -190,7 +190,7 @@ export class ResponsesController {
     if (body.prompt !== undefined) throw new ResponseStateError("Provider-stored prompt templates are not supported", 400);
     if (Array.isArray(body.input)) this.validateItems(z.array(z.record(z.unknown())).parse(body.input));
     validateServerToolInput(clean, family);
-    let request = parseRequest(family, clean, family === "anthropic" ? parseAnthropicVersion(req.headers["anthropic-version"]) : undefined);
+    let request = parseRequest(family, clean, ingressAnthropicVersion(family, req.headers["anthropic-version"]));
     const allow = family === "anthropic" ? ["anthropic-beta"] : ["openai-beta", "http-referer", "x-title"];
     const forwarded: Record<string, string> = {};
     for (const name of allow) if (typeof req.headers[name] === "string") forwarded[name] = req.headers[name] as string;

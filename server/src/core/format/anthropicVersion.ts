@@ -13,6 +13,19 @@ export function parseAnthropicVersion(value: unknown): AnthropicVersion {
   throw new FormatConversionError("Unsupported anthropic-version");
 }
 
+/** The ingress contract for a client request: only Messages clients have one,
+ * selected by their own `anthropic-version` header (missing = legacy). */
+export function ingressAnthropicVersion(family: string, header: unknown): AnthropicVersion | undefined {
+  return family === "anthropic" ? parseAnthropicVersion(header) : undefined;
+}
+
+/** Anthropic cache prewarm (prompt-caching "Pre-warming the cache"): a Messages
+ * client's `max_tokens: 0`. Only parsing a Messages request sets the ingress
+ * version, so an OpenAI-family client's zero ceiling never qualifies. */
+export function isAnthropicPrewarm(request: { anthropicVersion?: AnthropicVersion; params: { maxTokens?: number } }): boolean {
+  return request.anthropicVersion !== undefined && request.params.maxTokens === 0;
+}
+
 /** Validate the version at each boundary. A legacy input can be valid yet not
  * representable upstream; throwing here leaves ordinary fallback available. */
 export function validateAnthropicBody(body: Record<string, unknown>, version: AnthropicVersion): void {
