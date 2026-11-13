@@ -24,7 +24,13 @@ it.each(["anthropic", "openai_responses"] as const)("emits paused provider-execu
   const data = { id: "r", model: "m", created: 0, content: [{ type: "tool_use" as const, serverTool: true, id: "c", name: "web_search", input: { query: "q" } }], stopReason: "pause_turn" as const, usage: ZERO_USAGE };
   const collected = await collectStream(parseStream(family, serializeStream(family, fabricateStream(data, Infinity), { model: "m" })));
   expect(collected.incomplete).toBe(false); expect(collected.data.stopReason).toBe("pause_turn");
-  expect(collected.data.content[0]).toMatchObject({ id: "c" });
+  const first = collected.data.content[0];
+  if (family === "anthropic") {
+    // Authorized GA contract: provider-native protocol is opaque data, not local execution authority.
+    expect(first).toMatchObject({ type: "opaque", family: "anthropic", required: true,
+      value: { type: "server_tool_use", id: "c", name: "web_search", input: { query: "q" } } });
+    expect(first).not.toHaveProperty("hydrogenTool");
+  } else expect(first).toMatchObject({ id: "c" });
 });
 
 describe("OCR original-input routing and cache ordering", () => {
