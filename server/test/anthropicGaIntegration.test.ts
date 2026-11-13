@@ -67,7 +67,9 @@ beforeAll(async () => {
     { name: "ga-responses-provider", type: "openai_responses" },
   ];
   for (const provider of providers) {
-    const created = c.providers.create({ ...provider, baseUrl, apiKey: GA.providerKey });
+    // Anthropic's public provider base is the API origin; Chat/Responses use /v1.
+    const providerBase = provider.type === "anthropic" ? baseUrl.slice(0, -3) : baseUrl;
+    const created = c.providers.create({ ...provider, baseUrl: providerBase, apiKey: GA.providerKey });
     // Older model accepts non-default sampling under legacy; latest rejection is
     // version-driven, not accidentally the modern model's separate restriction.
     c.mappings.create({ modelId: model.id, providerId: created.id, upstreamModel: "claude-sonnet-4-5-20250929" });
@@ -76,7 +78,7 @@ beforeAll(async () => {
     const created = c.providers.create({ name: `ga-alt-${label}-provider`, type: "openai_completion", baseUrl,
       apiKey: GA.providerKey, anthropicVersion: version === GA.legacy ? GA.latest : GA.legacy,
       extraHeaders: { "Anthropic-Version": version === GA.legacy ? GA.latest : GA.legacy },
-      altEndpoints: [{ type: "anthropic", baseUrl, ...(version !== undefined ? { anthropicVersion: version } : {}) }],
+      altEndpoints: [{ type: "anthropic", baseUrl: baseUrl.slice(0, -3), ...(version !== undefined ? { anthropicVersion: version } : {}) }],
     });
     c.mappings.create({ modelId: model.id, providerId: created.id, upstreamModel: "claude-sonnet-4-5-20250929", families: ["anthropic"] });
     c.services.create({ name: `ga-alt-${label}`, definition: { timeoutMs: GA.timeoutMs, steps: [{ model: GA.model, provider: `ga-alt-${label}-provider` }] } });
