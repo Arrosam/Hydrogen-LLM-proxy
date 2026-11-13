@@ -1,3 +1,5 @@
+import type { AnthropicEffort } from "./thinking";
+
 /**
  * Canonical request parameters — the normalized superset of the knobs the three
  * wire formats expose. The proxy carries only this canonical shape internally;
@@ -49,7 +51,7 @@ export interface GenerationParams {
   /** Native nested options, replayed only by their own adapter. */
   anthropicThinking?: Record<string, unknown>;
   /** Effort is independent from the thinking switch in current Messages. */
-  anthropicEffort?: EffortLevel;
+  anthropicEffort?: AnthropicEffort;
   responsesReasoning?: Record<string, unknown>;
   responsesText?: Record<string, unknown>;
   stop?: string[];

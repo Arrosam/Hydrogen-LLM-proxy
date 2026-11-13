@@ -16,7 +16,7 @@ import {
 } from "../ir/content";
 import type { GenerationParams, ThinkingLevel } from "../ir/params";
 import { parseAnthropicVersion, validateAnthropicBody, type AnthropicVersion } from "./anthropicVersion";
-import { ThinkingPolicy } from "../ir/thinking";
+import { ANTHROPIC_EFFORTS, ThinkingPolicy } from "../ir/thinking";
 import { parseSSE, safeParseJson, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import { applyNonCanonical, assertContentFamily, assertStreamFamily, assertToolFamily, collectPassthrough, num, numOrUndef } from "./wire";
@@ -32,7 +32,6 @@ const GA_NATIVE_BLOCKS = new Set(["search_result", "tool_reference", "browser_st
 const TOOL_OPTIONS = ["type", "allowed_callers", "defer_loading", "eager_input_streaming", "input_examples"] as const;
 const CALL_METADATA = ["caller", "toolset_name"] as const;
 const RESPONSE_METADATA = ["container", "diagnostics", "stop_details", "stop_reason", "stop_sequence"] as const;
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 function pickFields(value: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
   return Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, structuredClone(value[key])]));
@@ -411,7 +410,7 @@ function parseParams(body: Record<string, unknown>): GenerationParams {
   const thinking = parseThinking(body);
   if (thinking) params.thinking = thinking;
   const output = body.output_config as Record<string, unknown> | undefined;
-  if (output && (EFFORTS as readonly unknown[]).includes(output.effort)) params.anthropicEffort = output.effort as GenerationParams["anthropicEffort"];
+  if (output && (ANTHROPIC_EFFORTS as readonly unknown[]).includes(output.effort)) params.anthropicEffort = output.effort as GenerationParams["anthropicEffort"];
   const format = output?.format as Record<string, unknown> | undefined;
   if (format?.type === "json_schema" && format.schema && typeof format.schema === "object") {
     params.responseFormat = { type: "json_schema", schema: structuredClone(format.schema) as Record<string, unknown> };
@@ -564,13 +563,10 @@ export class AnthropicRequest extends Request {
       out.thinking = p.anthropicThinking ?? tf.thinking;
       if (tf.effort && !p.anthropicThinking) {
         // `output_config` is shared -- structured outputs live there too -- so an
-        // effort merges INTO whatever the client sent rather than replacing it.
-        // It cannot ride the passthrough merge for this: that only fills keys the
-        // renderer left alone, so writing the key here would drop the client's
-        // `format` outright.
-        const own = p.passthrough?.family === "anthropic" ? p.passthrough.params.output_config : undefined;
-        const base = own && typeof own === "object" && !Array.isArray(own) ? (own as Record<string, unknown>) : {};
-        out.output_config = { ...base, ...(out.output_config as Record<string, unknown> | undefined), effort: tf.effort };
+        // effort merges INTO the client's object (`output`, built above) rather
+        // than replacing it. An explicitly supplied effort (ingress or override)
+        // outranks the level-derived default.
+        out.output_config = { ...output, effort: p.anthropicEffort ?? tf.effort };
       }
     }
     if (tf.max_tokens != null) out.max_tokens = tf.max_tokens;

@@ -8,7 +8,8 @@ import { FormatConversionError } from "../format/errors";
  * Anthropic's own effort scale. Hydrogen carries one extra rung at the bottom --
  * `minimal`, an OpenAI level -- which folds onto `low`.
  */
-export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export const ANTHROPIC_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type AnthropicEffort = typeof ANTHROPIC_EFFORTS[number];
 const TO_ANTHROPIC_EFFORT: Record<EffortLevel, AnthropicEffort> = {
   minimal: "low",
   low: "low",
