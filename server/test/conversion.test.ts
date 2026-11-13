@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { AnthropicRequest, AnthropicResponse, OpenAICompletionRequest, OpenAICompletionResponse, OpenAIResponsesRequest } from "../src/core/format";
 import type { RenderTarget } from "../src/core/ir/request";
+import { FormatConversionError } from "../src/core/format/errors";
 import type { StreamEvent } from "../src/core/ir/stream";
 
 const target = (extra: Partial<RenderTarget> = {}): RenderTarget => ({ upstreamModel: "up", ...extra });
@@ -187,10 +188,10 @@ describe("F9-F12: parameter adaptation toward Anthropic", () => {
     expect((OpenAICompletionRequest.construct(req).render(target()).stop as string[]).length).toBe(4);
   });
 
-  it("F10: a JSON response_format becomes an explicit system instruction", () => {
+  it("Decision Table UC7/AC7: JSON-object mode rejects an unenforced prompt-only substitute", () => {
+    // Authorized protocol-policy correction: a JSON instruction is not constrained decoding.
     const req = OpenAICompletionRequest.parse({ model: "svc", response_format: { type: "json_object" }, messages: [{ role: "user", content: "q" }] });
-    const body = AnthropicRequest.construct(req).render(target());
-    expect(String(body.system)).toContain("JSON");
+    expect(() => AnthropicRequest.construct(req).render(target())).toThrowError(FormatConversionError);
   });
 
   it("F11: a missing max_tokens is left missing, cap or no cap", () => {

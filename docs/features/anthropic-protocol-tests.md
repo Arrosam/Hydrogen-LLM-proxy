@@ -192,7 +192,20 @@ Parent requested additional coverage from independent production review before f
 | TC-38 | UC5,UC6 / AC5,AC6 | Same-family request native server_tool_use/result carries toolset_name even without caller; preserve all extension metadata. This is an explicit user preservation contract, not a claim that pinned server_tool_use schema names toolset_name. | EP | Not Run |
 | TC-39 | UC3–UC5 / AC3–AC5 | Rendering with cacheHint may add cache_control to a copied search_result/tool_reference wire block, never to canonical data or signed history. Rendering again with cacheHint off is not polluted by the earlier render. | State Transition | Not Run |
 
-The original 231 frozen cases completed green (98 format, 36 streaming, 97 integration) under Node 22.23.5/npm 10.9.9 before this addendum. No original assertions changed. Full root unit/integration regression is running separately; no system/manual/live-provider acceptance has been performed.
+Second review-derived use cases, still implementation-blind:
+
+| TC No. | UC / AC | Expected behavior and authority | Technique | Status |
+|---|---|---|---|---|
+| TC-40 | UC7 / AC7 | User-confirmed override E: explicit service thinking override clears stale ingress effort unless an explicit effort patch restores it; native wire-disabled plus independent effort remains intact without an override. Format constraints are not lost. | Decision Table | Not Run |
+| TC-41 | UC9 / AC9 | Canonical stopReason override such as pause_turn wins stale raw Anthropic termination; unchanged native special/future reasons remain exact. | Decision Table | Not Run |
+| TC-42 | UC8,UC10 / AC8,AC10 | requireAnswer recognizes actionable initial text_start.part and full content_part text/tool/native call; blanks and reasoning alone remain errors. | State Transition | Not Run |
+| TC-43 | UC3,UC6 / AC3,AC6 | Full-history stage, persistence and hosted response appends preserve native provenance and exact signed block order/boundaries. Public wire equivalence is primary; current canonical origin flag must not be discarded on copies. | State Transition | Not Run |
+
+Authorized legacy-assertion correction: old tests expecting OpenAI `response_format: {type: json_object}` to become a plain system instruction contradict the approved no-silent-semantic-loss rule. Official structured-output docs describe constrained schema decoding, not merely prompt text. A prompt to produce JSON is not an equivalent enforced JSON-object mode. Parent authorized changing only those two obsolete prompt-instruction expectations to explicit FormatConversionError, with no unrelated assertion weakening. Native JSON-schema mapping tests remain unchanged.
+
+The original 231 frozen cases completed green (98 format, 36 streaming, 97 integration) under Node 22.23.5/npm 10.9.9 before this addendum. No original assertions changed. Addendum committed before fixes as `e902a5125ebae4babfab05b01176903aa689fca4`: 19 new tests, initial red 15 failed / 4 passed, exit 1. Failures reproduced direct live required-semantic loss, direct required-foreign request/renderSelf loss, missing server-call namespace without caller, and cacheHint mutation. Response render wrapper, native result namespace and plain-text controls passed.
+
+Full root `npm test` first regression run (launched before the addendum existed): server 2118 tests, 2090 passed / 28 failed, 89 files, exit 1. Root `&&` chain did not reach web/release. Failure groups are existing JSON-object fallback expectations, enumerable canonical usage/history shape expectations, local paused native-tool/resume semantics, stream replay-guard event/HTTP framing and clean-EOF/garbage retry recovery. These are not all automatically feature regressions: baseline comparison and compatibility triage are pending. The unchanged remaining scripts were run independently after root short-circuited: web jsdom **99/99 passed** across 9 files; release-plan metadata/temporary CLI **10/10 passed**, both exit 0. Combined script results before addendum: **2227 total, 2199 passed / 28 failed**; root itself remains failed. This run and the independent tests are unit/integration fixtures only; no system/manual/live-provider acceptance has been performed.
 
 ## Execution and evidence log
 
