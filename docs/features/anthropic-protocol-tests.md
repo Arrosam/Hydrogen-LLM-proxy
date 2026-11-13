@@ -213,7 +213,7 @@ TC-44 tests-first commit `e1d96f7beb7dd60067811510982d607a775fecee`: initial iso
 
 ### Removed sampling null-presence boundary
 
-TC-45 / UC1–UC2 / AC1–AC2 / **Decision Table**: official versioning states latest requests sending any removed sampling parameter return 400; null is parameter presence, not omission. For each temperature/top_p/top_k test permissive legacy ingress targeting configured latest: reject with parameter-specific 400 before provider I/O rather than dropping the null key. No claim is made that legacy providers accept null values; that would require separate official legacy validation evidence. This adds a previously unexercised partition without changing frozen assertions. Parent requested the audit-boundary coverage before any corrective implementation. Status: Not Run.
+TC-45 / UC1–UC2 / AC1–AC2 / **Decision Table**: official versioning states latest requests sending any removed sampling parameter return 400; null is parameter presence, not omission. For each temperature/top_p/top_k test permissive legacy ingress targeting configured latest: reject with parameter-specific 400 before provider I/O rather than dropping the null key. No claim is made that legacy providers accept null values; that would require separate official legacy validation evidence. This adds a previously unexercised partition without changing frozen assertions. Parent requested the audit-boundary coverage before any corrective implementation. Initial red at tests-only commit `6fe3b9c3f3d78949a3f9092414bacc8c22bb6662`: all **3/3 failed** because configured-latest requests returned 200 instead of 400; no original assertion changed. Final post-fix full run: **3/3 passed unchanged**, with all other independent/regression cases green.
 
 Authorized legacy-assertion correction: old tests expecting OpenAI `response_format: {type: json_object}` to become a plain system instruction contradict the approved no-silent-semantic-loss rule. Official structured-output docs describe constrained schema decoding, not merely prompt text. A prompt to produce JSON is not an equivalent enforced JSON-object mode. Parent authorized changing only those two obsolete prompt-instruction expectations to explicit FormatConversionError, with no unrelated assertion weakening. Native JSON-schema mapping tests remain unchanged.
 
@@ -227,7 +227,24 @@ Second addendum committed before E/F/G fixes as `078c8ebe9a6e59f5fdf3bcf10aea00a
 
 Latest targeted regression diagnostic: **569 tests, 565 passed / 4 failed**, 16 files, exit 1. **All five independent Anthropic suites: 267/267 passed** (98 format, 36 streaming, 97 integration, 19 safety, 17 overrides). Existing stream EOF/garbage recovery, thinking replay guards, saved snapshots, canonical history, format and authorized JSON-object rejection cases passed. Remaining existing failures were two exact canonical usage equalities (extra native output-token detail only), paused-call canonical top-level-id expectation versus opaque representation, and stateless local native receipt resume. These remain explicitly unresolved; root suite acceptance not claimed. No test expectations changed to obtain this green subset.
 
-Second full root run on settled tree (before TC-44 discovery): server **2154/2154 passed** across 91 files. Web **98 passed / 1 failed**, so release did not run and root exited 1. The sole web failure was the unchanged empty-prefix settings test observing an initially empty input before expected default state loaded. Earlier independent web run passed, and an immediate unchanged full-web rerun again passed **99/99**; record this as an intermittent initialization/timing failure, not hidden by rerun. No UI assertion or production UI change was made by this test author. Final full root run including TC-44 is pending.
+Second full root run on settled tree (before TC-44 discovery): server **2154/2154 passed** across 91 files. Web **98 passed / 1 failed**, so release did not run and root exited 1. The sole web failure was the unchanged empty-prefix settings test observing an initially empty input before expected default state loaded. Earlier independent web run passed, and an immediate unchanged full-web rerun again passed **99/99**; record this as an intermittent initialization/timing failure, not hidden by rerun. No UI assertion or production UI change was made by this test author. Subsequent full root gate including TC-44 completed **exit 0: server 2158/2158, web 99/99, release metadata 10/10, total 2267/2267**, before TC-45 was added. The earlier flake remains disclosed.
+
+## Final automated result
+
+**Final complete root `npm test`: exit 0, 2270/2270 passed** under isolated Node 22.23.5/npm 10.9.9 with the sanitized environment described below.
+
+| Gate | Files | Passed | Failed |
+|---|---:|---:|---:|
+| Server unit/integration | 92 | 2161 | 0 |
+| Web jsdom component tests | 9 | 99 | 0 |
+| Release-plan metadata/temporary CLI tests | 1 | 10 | 0 |
+| **Combined** | **102** | **2270** | **0** |
+
+All six independent Anthropic suites passed **274/274**: format 98, streaming 36, public loopback integration 100, conversion-safety 19, override/history 17 and completed-native no-replay 4. TC-45 null-presence boundary passed all three unchanged. Final server duration 144.63 seconds (long retry fixtures), web 4.68 seconds. No background test jobs or terminal sessions remain owned by this test author.
+
+Independent test author did not inspect production implementation/parent edits at any point. Implementer received only expected behaviors, counts and failure descriptions, never test code. Original assertions stayed frozen except the explicitly documented user/version-format decision and authorized obsolete legacy expectation corrections above; fixture base correction did not alter assertions. Extra safety/override/no-replay/null cases were committed and demonstrated red before their implementation fixes.
+
+This is **automated unit/integration tested**, not system/manual acceptance or release. Parent separately owns typecheck/build evidence and packaging SHA. No push, merge, release, deployment, real credential change, external API or paid provider invocation was performed by this author. The one earlier unchanged web initialization flake remains disclosed despite subsequent unchanged green reruns and final green root gates.
 
 ## Execution and evidence log
 
