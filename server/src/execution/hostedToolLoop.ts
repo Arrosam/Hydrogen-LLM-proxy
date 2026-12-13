@@ -8,7 +8,7 @@ import type { Transport } from "../core/upstream/transport";
 import { missingAnswerFor } from "../core/ir/answer";
 import { failureMessage, failureStatus } from "../core/proxy/errors";
 import { callService, type ServiceCall } from "./serviceCall";
-import type { ModelService, InvokeOptions } from "./modelService";
+import { generationOf, stampResponse, type ModelService, type InvokeOptions } from "./modelService";
 import type { InvokeValue } from "./outcome";
 import { HostedToolOptionsSchema, type HostedToolOptions } from "./definition";
 import { callHttpTool, type HttpTool } from "./toolHttp";
@@ -285,7 +285,8 @@ export async function runHostedTools(
         call.latencyMs = Date.now() - started; call.error = error instanceof Error ? error.message : "Model stream failed";
         fail(call.error, call.status);
       }
-      value = { ...stream, response: buildResponse(stream.family, collected!.data) };
+      // The round's generation binds its output exactly as a buffered call does.
+      value = { ...stream, response: stampResponse(buildResponse(stream.family, collected!.data), generationOf(stream)) };
       call.latencyMs = Date.now() - started; call.usage = value.response.usage;
       call.response = serializeForLog(value.response.toLogPayload(), logMaxChars());
     } else {
