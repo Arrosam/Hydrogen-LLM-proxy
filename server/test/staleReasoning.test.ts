@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { orderReasoningFirst, stripStaleReasoning, type Message } from "../src/core/ir/content";
 import { AnthropicRequest, AnthropicResponse, OpenAICompletionRequest, OpenAICompletionResponse, OpenAIResponsesRequest } from "../src/core/format";
 import type { RenderTarget } from "../src/core/ir/request";
+import { DEFAULT_REPLAY_POLICY } from "../src/core/context/policy";
 import type { StreamContext, StreamEvent } from "../src/core/ir/stream";
 
 const hasReasoning = (m: Message | undefined): boolean => !!m && m.content.some((p) => p.type === "reasoning");
@@ -95,7 +96,7 @@ describe("DeepSeek reasoning dialects (openai_completion)", () => {
     expect(assistant.reasoning_text).toBe("why");
   });
 
-  it("keeps the tool-call turn's reasoning through a full multi-turn round trip", () => {
+  it("keeps every turn's reasoning through a full multi-turn round trip (no stale-turn filter, ARCH 4.2 step 7)", () => {
     const req = OpenAICompletionRequest.parse({
       model: "svc",
       messages: [
@@ -115,8 +116,9 @@ describe("DeepSeek reasoning dialects (openai_completion)", () => {
     const assistants = (body.messages as Record<string, unknown>[]).filter((m) => m.role === "assistant");
     // The tool-calling turn keeps its reasoning (DeepSeek 400s without it) ...
     expect(assistants[0].reasoning_content).toBe("tool why");
-    // ... while the completed tool-less turn sheds its stale reasoning.
-    expect(assistants[1].reasoning_content).toBeUndefined();
+    // ... and so does the completed tool-less turn: the Chat renderer applies no
+    // stale-turn filter; projection decides what reaches the target (ARCH 4.2 step 7, 5.2).
+    expect(assistants[1].reasoning_content).toBe("prose why");
   });
 });
 
@@ -258,13 +260,14 @@ describe("resent reasoning is decided by the EGRESS family, not the ingress", ()
     expect(assistant.content[0]).toEqual({ type: "thinking", thinking: "thought", signature: "sig-abc" });
   });
 
-  it("OpenAI completion egress still drops it — that endpoint rejects it back", () => {
+  it("OpenAI completion egress renders a completed turn's reasoning in the configured field (no stale-turn filter, ARCH 4.2 step 7, 5.2)", () => {
     const req = OpenAICompletionRequest.parse(openAiBody());
-    const out = OpenAICompletionRequest.construct(req).render(target());
+    const out = OpenAICompletionRequest.construct(req).render({ ...target(), replayPolicy: DEFAULT_REPLAY_POLICY });
 
     const assistant = (out.messages as Array<Record<string, unknown>>).find((m) => m.role === "assistant")!;
+    expect(assistant.reasoning_content).toBe("thought about q1");
+    // One field only: the policy's chatReasoningField (PLAN F4).
     expect(assistant.reasoning).toBeUndefined();
-    expect(assistant.reasoning_content).toBeUndefined();
     expect(assistant.content).toBe("a1");
   });
 
@@ -332,7 +335,7 @@ describe("resent reasoning is decided by the EGRESS family, not the ingress", ()
     expect(assistant.content[0].thinking).toBe("summarized thought");
   });
 
-  it("an Anthropic-ingress request routed to an OpenAI provider is still stripped", () => {
+  it("an Anthropic-ingress thinking block routed to an OpenAI provider reaches it as readable reasoning, never its signature (ARCH 4.2 step 7, 4.3)", () => {
     const req = AnthropicRequest.parse({
       model: "svc",
       max_tokens: 1024,
@@ -342,11 +345,14 @@ describe("resent reasoning is decided by the EGRESS family, not the ingress", ()
         { role: "user", content: [{ type: "text", text: "q2" }] },
       ],
     });
-    const out = OpenAICompletionRequest.construct(req).render(target());
+    const out = OpenAICompletionRequest.construct(req).render({ ...target(), replayPolicy: DEFAULT_REPLAY_POLICY });
 
     const assistant = (out.messages as Array<Record<string, unknown>>).find((m) => m.role === "assistant")!;
+    expect(assistant.reasoning_content).toBe("stale");
     expect(assistant.reasoning).toBeUndefined();
-    expect(assistant.reasoning_content).toBeUndefined();
+    // The Anthropic signature has no Chat field and is not carried as details.
+    expect(assistant.reasoning_details).toBeUndefined();
+    expect(Object.keys(assistant).sort()).toEqual(["content", "reasoning_content", "role"]);
   });
 });
 
