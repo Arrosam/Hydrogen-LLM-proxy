@@ -10,7 +10,10 @@ import { expectedReplacementId } from "./frames";
  *    companion carriers (§6.2) and reserved `hy2_` ids.
  *  - stripped(): what ARCH §11.4 says echo(e) must become before parsing. It is
  *    the oracle: the strip result and the upstream body must equal what this
- *    body produces.
+ *    body produces. Amended 2026-12-13 (fix/c0-thinking-signature): a thinking
+ *    block or reasoning item whose signature/encrypted_content is an envelope
+ *    is removed whole, readable text included (unsigned thinking is invalid on
+ *    first-party Anthropic).
  */
 export type Family = "anthropic" | "openai_completion" | "openai_responses";
 export const FAMILIES: readonly Family[] = Object.freeze(["anthropic", "openai_completion", "openai_responses"]);
@@ -55,6 +58,8 @@ const ARGS_2 = { city: "Lyon" };
 type Body = Record<string, unknown>;
 type Variant = { kind: "raw" } | { kind: "echo"; e: string } | { kind: "stripped" };
 const isEcho = (v: Variant): v is { kind: "echo"; e: string } => v.kind === "echo";
+/** `item` except in the stripped variant (an envelope-signed block the strip removes whole). */
+const signed = <T>(v: Variant, item: T): T[] => (v.kind === "stripped" ? [] : [item]);
 /** `item` only in the echo variant (a carrier the strip must remove). */
 const carrier = <T>(v: Variant, item: (e: string) => T): T[] => (isEcho(v) ? [item(v.e)] : []);
 const toolIds = (v: Variant, raw: readonly [string, string]): [string, string] =>
@@ -64,7 +69,7 @@ const toolIds = (v: Variant, raw: readonly [string, string]): [string, string] =
 
 function anthropic(v: Variant): Body {
   const [id1, id2] = toolIds(v, [IDS.RAW_ANTHROPIC_1, IDS.RAW_ANTHROPIC_2]);
-  const signature = v.kind === "raw" ? { signature: TEXT.RAW_SIGNATURE } : isEcho(v) ? { signature: v.e } : {};
+  const signature = v.kind === "raw" ? TEXT.RAW_SIGNATURE : isEcho(v) ? v.e : "";
   const companion = carrier(v, (e) => ({ type: "thinking", thinking: "", signature: e }));
   return {
     max_tokens: TEXT.MAX_TOKENS,
@@ -72,7 +77,7 @@ function anthropic(v: Variant): Body {
     messages: [
       { role: "user", content: TEXT.QUESTION },
       { role: "assistant", content: [
-        { type: "thinking", thinking: TEXT.THOUGHT, ...signature },
+        ...signed(v, { type: "thinking", thinking: TEXT.THOUGHT, signature }),
         ...(v.kind === "raw" ? [{ type: "redacted_thinking", data: TEXT.RAW_REDACTED }] : carrier(v, (e) => ({ type: "redacted_thinking", data: e }))),
         { type: "text", text: TEXT.ANSWER },
         ...companion,
@@ -129,9 +134,9 @@ function responses(v: Variant): Body {
   return {
     input: [
       { role: "user", content: TEXT.QUESTION },
-      reasoning("rs_1", true),
+      ...signed(v, reasoning("rs_1", true)),
       ...companion("rs_2"),
-      reasoning("rs_3", true, true),
+      ...signed(v, reasoning("rs_3", true, true)),
       { type: "message", ...id(IDS.RAW_MESSAGE, IDS.RESERVED_MESSAGE), role: "assistant", content: [{ type: "output_text", text: TEXT.ANSWER }] },
       ...companion("rs_4"),
       fc(IDS.CALL_1, ARGS_1, id(IDS.RAW_FUNCTION, IDS.RESERVED_FUNCTION)),

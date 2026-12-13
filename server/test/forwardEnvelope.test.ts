@@ -13,7 +13,8 @@
  *    case variants; id length limits (Chat 40, Anthropic 64); an empty summary.
  *  - DECISION TABLE: Chat detail {data envelope?} x {format hydrogen-v2?};
  *    Responses reasoning {envelope?} x {readable summary/content?}; Anthropic
- *    thinking {envelope?} x {readable text?}.
+ *    thinking {envelope?} x {readable text?}. Amended 2026-12-13: an envelope
+ *    removes the whole block/item whether or not its text is readable.
  *  - STATE TRANSITION: stateful Responses (previous_response_id, conversation
  *    items) — envelope-bearing input stored and replayed on a later turn.
  *  - ERROR GUESSING: malformed shapes, unauthenticated requests.
@@ -160,7 +161,7 @@ describe("§11.4 Responses rows: ids and reasoning items", () => {
     const body = { input: [fc(IDS.RESERVED_FUNCTION, callId), { type: "function_call_output", call_id: callId, output: TEXT.RESULT_1 }] };
     expect(strip("openai_responses", body)).toEqual({ input: [fc(undefined, callId), { type: "function_call_output", call_id: callId, output: TEXT.RESULT_1 }] });
   });
-  it("BVA: reasoning item whose only summary text is empty is not readable, so it is removed with its envelope", () => {
+  it("BVA: reasoning item whose only summary text is empty is removed with its envelope", () => {
     const body = { input: [{ role: "user", content: TEXT.QUESTION }, { type: "reasoning", id: "rs_x", summary: [{ type: "summary_text", text: "" }], encrypted_content: ENVELOPE }] };
     expect(strip("openai_responses", body)).toEqual({ input: [{ role: "user", content: TEXT.QUESTION }] });
   });
@@ -174,7 +175,7 @@ describe("mixed: raw provider values and envelopes in one request", () => {
   it("anthropic: a raw-signed thinking block keeps its signature next to an envelope-signed one", () => {
     const rawThinking = { type: "thinking", thinking: TEXT.THOUGHT, signature: TEXT.RAW_SIGNATURE };
     const body = { messages: [{ role: "assistant", content: [rawThinking, { type: "thinking", thinking: TEXT.THOUGHT, signature: ENVELOPE }, { type: "text", text: TEXT.ANSWER }] }] };
-    expect(strip("anthropic", body)).toEqual({ messages: [{ role: "assistant", content: [rawThinking, { type: "thinking", thinking: TEXT.THOUGHT }, { type: "text", text: TEXT.ANSWER }] }] });
+    expect(strip("anthropic", body)).toEqual({ messages: [{ role: "assistant", content: [rawThinking, { type: "text", text: TEXT.ANSWER }] }] });
   });
   it("chat: a v1 envelope and a raw detail survive while hydrogen-v2 carriers go", () => {
     const keep = [{ type: TEXT.CHAT_DETAIL_TYPE, data: NOT_ENVELOPES.v1ReasoningEnvelope, index: 0 }, { type: TEXT.CHAT_DETAIL_TYPE, data: TEXT.RAW_ENCRYPTED, index: 2 }];
@@ -183,6 +184,26 @@ describe("mixed: raw provider values and envelopes in one request", () => {
   });
   it("values repacked from every source protocol are stripped from every 2.3.x layout", () => {
     for (const f of FAMILIES) for (const e of [ENVELOPES.fromChatSource, ENVELOPES.fromResponsesSource, ENVELOPES.fromGoogleSource]) expect(strip(f, echo(f, e))).toEqual(stripped(f));
+  });
+});
+
+describe("regression (real Anthropic, 2026-12-13 case 5): no unsigned thinking is ever produced", () => {
+  const thought = (signature: string) => ({ type: "thinking", thinking: TEXT.THOUGHT, signature });
+  const turn = (content: unknown[]) => ({ messages: [{ role: "user", content: TEXT.QUESTION }, { role: "assistant", content }, { role: "user", content: TEXT.FOLLOW_UP }] });
+  it("anthropic: readable thinking whose signature is an envelope is removed whole; the text block stays", () => {
+    expect(strip("anthropic", turn([thought(ENVELOPES.block), { type: "text", text: TEXT.ANSWER }]))).toEqual(turn([{ type: "text", text: TEXT.ANSWER }]));
+  });
+  it("anthropic: an assistant turn left with no content is removed, never sent as an empty content array", () => {
+    const body = turn([thought(ENVELOPES.block), { type: "redacted_thinking", data: ENVELOPES.fragment }]);
+    expect(strip("anthropic", body)).toEqual({ messages: [{ role: "user", content: TEXT.QUESTION }, { role: "user", content: TEXT.FOLLOW_UP }] });
+  });
+  it("anthropic: an assistant turn the client already sent empty is not the strip's to remove", () => {
+    const body = turn([]);
+    expect(strip("anthropic", body)).toBe(body);
+  });
+  it("responses: a reasoning item with a readable summary and an envelope is removed whole", () => {
+    const item = { type: "reasoning", id: "rs_x", summary: [{ type: "summary_text", text: TEXT.THOUGHT }], encrypted_content: ENVELOPE };
+    expect(strip("openai_responses", { input: [{ role: "user", content: TEXT.QUESTION }, item] })).toEqual({ input: [{ role: "user", content: TEXT.QUESTION }] });
   });
 });
 
@@ -249,6 +270,36 @@ describe("system: real app -> captured upstream request", () => {
       }
     });
   }
+
+  /** Every thinking block sent to an Anthropic upstream is signed, and no turn is empty. */
+  const expectValidAnthropicUpstream = (s: Sent) => {
+    for (const m of s.upstream[0].body.messages as Array<{ content: unknown }>) {
+      expect(m.content).not.toEqual([]);
+      for (const b of Array.isArray(m.content) ? m.content : []) if (b.type === "thinking") expect(b).toHaveProperty("signature");
+    }
+  };
+  it("regression case 5 at the wire: anthropic client echoing readable thinking with an envelope signature -> anthropic upstream", async () => {
+    const body = { max_tokens: TEXT.MAX_TOKENS, thinking: { type: "enabled", budget_tokens: TEXT.THINKING_BUDGET }, messages: [
+      { role: "user", content: TEXT.QUESTION },
+      { role: "assistant", content: [{ type: "thinking", thinking: TEXT.THOUGHT, signature: ENVELOPES.block }, { type: "text", text: TEXT.ANSWER }] },
+      { role: "user", content: TEXT.FOLLOW_UP },
+    ] };
+    const s = await h.send("anthropic", "anthropic", body);
+    expectOk(s);
+    expectValidAnthropicUpstream(s);
+    expect(s.upstream[0].raw).not.toContain(TEXT.THOUGHT);
+    expect(s.upstream[0].raw).toContain(TEXT.ANSWER);
+  });
+  it("regression: responses client echoing a readable reasoning item with an envelope -> anthropic upstream sends no unsigned thinking", async () => {
+    const s = await h.send("openai_responses", "anthropic", { input: [
+      { role: "user", content: TEXT.QUESTION },
+      { type: "reasoning", id: "rs_x", summary: [{ type: "summary_text", text: TEXT.THOUGHT }], encrypted_content: ENVELOPE },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: TEXT.ANSWER }] },
+      { role: "user", content: TEXT.FOLLOW_UP },
+    ] });
+    expectOk(s);
+    expectValidAnthropicUpstream(s);
+  });
 
   it("T0-7 at the wire: anthropic -> anthropic upstream carries the paired short ids", async () => {
     const s = await h.send("anthropic", "anthropic", echo("anthropic", ENVELOPE));
