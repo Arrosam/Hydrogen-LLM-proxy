@@ -3,13 +3,16 @@ import type { Family } from "../core/ir/params";
 import type { ContentPart, FilePart, Message } from "../core/ir/content";
 import type { Request, RequestData } from "../core/ir/request";
 import type { Transport } from "../core/upstream/transport";
+import { GOOGLE_REQUEST } from "../core/format/google/request";
 
 /**
  * File pre-pass: fetch a URL attachment and inline its bytes for an egress
  * family that cannot carry a URL.
  *
  * Anthropic (`document.source.type: "url"`) and OpenAI Responses (`file_url`)
- * both take a URL and fetch it themselves. Chat Completions does not: its only
+ * both take a URL and fetch it themselves; the Gemini API takes only its own
+ * Cloud Storage and Files API URIs (`fileData.fileUri`) and needs the bytes of
+ * any other URL. Chat Completions does not: its only
  * inline shape is `file_data`, which means the file's actual bytes. Writing the
  * URL string there produces a document whose content is the literal URL, so the
  * pre-pass downloads it once here and hands the upstream real bytes -- the same
@@ -27,8 +30,16 @@ import type { Transport } from "../core/upstream/transport";
  * networks the client cannot.
  */
 
-/** Egress families whose wire format can carry a file by URL as-is. */
-const URL_CAPABLE: ReadonlySet<Family> = new Set<Family>(["anthropic", "openai_responses"]);
+const ANY_URL = (): boolean => true;
+const NO_URL = (): boolean => false;
+
+/** Per egress family: whether its wire format can carry this file URL as-is. */
+const URL_CAPABLE: Readonly<Record<Family, (url: string) => boolean>> = Object.freeze({
+  anthropic: ANY_URL,
+  openai_responses: ANY_URL,
+  openai_completion: NO_URL,
+  google_generative_ai: (url: string) => GOOGLE_REQUEST.FILE_URI_PREFIXES.some(prefix => url.startsWith(prefix)),
+});
 
 /** Redirect hops followed before giving up. Each hop is re-checked by the guard. */
 const MAX_REDIRECTS = 5;
@@ -43,13 +54,13 @@ export const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_ATTACHMENT_URLS = 32;
 
-const isUrlFile = (p: ContentPart): p is FilePart & { source: { kind: "url"; url: string } } =>
-  p.type === "file" && p.source.kind === "url";
+/** A URL attachment the egress family cannot carry as-is. */
+const isUrlFile = (p: ContentPart, family: Family): p is FilePart & { source: { kind: "url"; url: string } } =>
+  p.type === "file" && p.source.kind === "url" && !URL_CAPABLE[family](p.source.url);
 
 /** Whether this request has anything the target family would have to inline. */
 export function needsUrlFileInlining(request: Request, family: Family): boolean {
-  if (URL_CAPABLE.has(family)) return false;
-  return request.messages.some((m) => m.content.some(isUrlFile));
+  return request.messages.some((m) => m.content.some(p => isUrlFile(p, family)));
 }
 
 /** The media type to label the inlined bytes with. The provider re-sniffs the
@@ -165,7 +176,7 @@ export async function inlineUrlFiles(
 
   const urls = new Set<string>();
   const references = new Map<string, number>();
-  for (const m of request.messages) for (const p of m.content) if (isUrlFile(p)) {
+  for (const m of request.messages) for (const p of m.content) if (isUrlFile(p, family)) {
     urls.add(p.source.url);
     references.set(p.source.url, (references.get(p.source.url) ?? 0) + 1);
   }
@@ -193,7 +204,7 @@ export async function inlineUrlFiles(
   const messages: Message[] = request.messages.map((m) => ({
     ...m,
     content: m.content.map((p): ContentPart => {
-      if (!isUrlFile(p)) return p;
+      if (!isUrlFile(p, family)) return p;
       const got = fetched.get(p.source.url)!;
       return { ...p, source: { kind: "base64", mediaType: got.mediaType, data: got.data } };
     }),

@@ -23,7 +23,6 @@ import {
 import { imageHash, type OcrCacheStore } from "./ocrCache";
 import type { AttemptFailure, AttemptResult } from "./steps";
 import type { Invocation, InvokeValue, StreamInvocation } from "./outcome";
-import type { ProgressRecorder } from "../observability/progressRecorder";
 import { prepareServerTools, retainServerToolReceipts, ServerToolPreflightError, validateServerToolBindings, type HostedToolReceipt, type PreparedServerTools } from "./serverTools";
 
 /** How deep nested Micro Agents may reference one another before we stop. */
@@ -462,7 +461,7 @@ export class MicroAgent extends ModelService {
               prog?.record("agent", "agent.stage.done", `stage "${stage.name}" (nested agent) completed`, { stage: stage.name, latencyMs: wrapper.latencyMs });
             } else {
               prog?.record("agent", "agent.stage.call", `stage "${stage.name}": calling service "${stage.service}"`, { stage: stage.name, service: stage.service });
-              const { call, result } = await this.callService(r.executor, stageReq, childOverrides, { stage: stage.name, service: stage.service }, opts.signal, stage.timeoutMs, prog, opts.hosted, attachmentLimit, opts.thinkingProcessing, opts.serverTools, opts.serverToolRound, opts.onStepProgress, opts.callerToolValidation, opts.resumeToolCalls, opts.onPendingToolExecution);
+              const { call, result } = await this.callService(r.executor, stageReq, childOverrides, { stage: stage.name, service: stage.service }, { timeoutMs: stage.timeoutMs, progress: prog, maxAttachmentBytes: attachmentLimit }, opts);
               calls.push(call);
               if (!result.ok) {
                 prog?.record("agent", "agent.stage.fail", `stage "${stage.name}" failed: ${result.message}`, { stage: stage.name, status: result.status });
@@ -474,7 +473,7 @@ export class MicroAgent extends ModelService {
           } else if (stage.steps && stage.steps.length) {
             prog?.record("agent", "agent.stage.call", `stage "${stage.name}": calling inline steps`, { stage: stage.name });
             const anon = new ModelService({ timeoutMs: stage.timeoutMs ?? agent.timeoutMs, steps: stage.steps }, this.deps);
-            const { call, result } = await this.callService(anon, stageReq, childOverrides, { stage: stage.name }, opts.signal, stage.timeoutMs, prog, opts.hosted, attachmentLimit, opts.thinkingProcessing, opts.serverTools, opts.serverToolRound, opts.onStepProgress, opts.callerToolValidation, opts.resumeToolCalls, opts.onPendingToolExecution);
+            const { call, result } = await this.callService(anon, stageReq, childOverrides, { stage: stage.name }, { timeoutMs: stage.timeoutMs, progress: prog, maxAttachmentBytes: attachmentLimit }, opts);
             calls.push(call);
             if (!result.ok) {
               prog?.record("agent", "agent.stage.fail", `stage "${stage.name}" (inline) failed: ${result.message}`, { stage: stage.name, status: result.status });
@@ -523,20 +522,13 @@ export class MicroAgent extends ModelService {
     stageReq: Request,
     overrides: RequestOverrides | undefined,
     meta: { stage: string; service?: string },
-    signal: AbortSignal | undefined,
-    timeoutMs: number | undefined,
-    prog: ProgressRecorder | null = null,
-    hosted?: InvokeOptions["hosted"],
-    maxAttachmentBytes?: number,
-    thinkingProcessing?: boolean,
-    serverTools?: InvokeOptions["serverTools"],
-    serverToolRound?: number,
-    onStepProgress?: InvokeOptions["onStepProgress"],
-    callerToolValidation?: InvokeOptions["callerToolValidation"],
-    resumeToolCalls?: InvokeOptions["resumeToolCalls"],
-    onPendingToolExecution?: InvokeOptions["onPendingToolExecution"],
+    stage: Pick<InvokeOptions, "timeoutMs" | "progress" | "maxAttachmentBytes">,
+    opts: InvokeOptions,
   ): Promise<{ call: ServiceCall; result: AttemptResult<InvokeValue> }> {
-    return callService(service, stageReq, overrides, meta, { signal, timeoutMs, progress: prog, hosted, maxAttachmentBytes, thinkingProcessing, serverTools, serverToolRound, onStepProgress, callerToolValidation, resumeToolCalls, onPendingToolExecution }, () => this.resolveLogMaxChars());
+    // A stage runs under the agent's own timeout, progress and attachment
+    // budget; the caller's continuation, tool and replay context pass through.
+    const { signal, hosted, thinkingProcessing, serverTools, serverToolRound, onStepProgress, callerToolValidation, resumeToolCalls, onPendingToolExecution, replayKeys } = opts;
+    return callService(service, stageReq, overrides, meta, { signal, hosted, thinkingProcessing, serverTools, serverToolRound, onStepProgress, callerToolValidation, resumeToolCalls, onPendingToolExecution, replayKeys, ...stage }, () => this.resolveLogMaxChars());
   }
 
   private stageRequestPayload(stageReq: Request): string {

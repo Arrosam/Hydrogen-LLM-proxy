@@ -10,7 +10,7 @@ import { resolveWebDir } from "./util/paths";
 import { fuzzyRewriteUrl } from "./transport/fuzzyUrl";
 import type { Container } from "./composition/container";
 import { adminRoutes } from "./transport/adminRoutes";
-import { ProxyController } from "./transport/proxyController";
+import { ProxyController, proxyReplay } from "./transport/proxyController";
 import { ResponsesController } from "./transport/responsesController";
 import { MediaController } from "./transport/mediaController";
 import { toolDiscoveryRoutes } from "./transport/toolDiscoveryRoutes";
@@ -105,6 +105,7 @@ export async function buildApp(c: Container): Promise<FastifyInstance> {
     logger: bestEffortLogger(c.requestLogger),
     requestGate: c.requestGate,
     videoSigningKey: cfg.sessionSecret,
+    replay: proxyReplay(cfg.masterKey),
     usage: c.usageMeter,
     activeRequests: c.activeRequests,
     streamCommitGraceMs: cfg.streamCommitGraceMs,

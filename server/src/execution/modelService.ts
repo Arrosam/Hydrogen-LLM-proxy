@@ -1,5 +1,22 @@
 import { addUsage, ZERO_USAGE } from "../core/ir/usage";
-import { buildRequest } from "../core/format/registry";
+import { buildRequest, PublicCallIds } from "../core/format/registry";
+import type { ResolvedTarget } from "../catalog/catalog";
+import { project } from "../core/context/project";
+import { prefixDigest } from "../core/context/prefixDigest";
+import { presetReplayPolicy, resolveReplayPolicy } from "../core/context/policy";
+import type { ProtocolReplayRules, ResolvedReplayTarget } from "../core/context/types";
+import { ANTHROPIC_REPLAY_RULES } from "../core/context/protocols/anthropic";
+import { COMPLETION_REPLAY_RULES } from "../core/context/protocols/completion";
+import { RESPONSES_REPLAY_RULES } from "../core/context/protocols/responses";
+import { GOOGLE_REPLAY_RULES } from "../core/context/protocols/google";
+import { isPendingBinding, isUpstreamOutput, newGenerationTurn, type BindablePart, type ContentPart } from "../core/ir/content";
+import type { AssistantSource } from "../core/ir/producer";
+import type { Response } from "../core/ir/response";
+import type { RenderTarget } from "../core/ir/request";
+import type { ThinkingLevel } from "../core/ir/params";
+import type { ReplayKeyring } from "../security/replayKeys";
+import { providerFailure, withReplayRejection } from "../core/upstream/providerError";
+import type { SendFailure } from "../core/upstream/outcome";
 import { requireAnswer } from "../core/ir/answer";
 import { FormatConversionError } from "../core/format/errors";
 import type { Family, RequestOverrides } from "../core/ir/params";
@@ -35,6 +52,87 @@ function mergeForwardHeaders(
     if (allow.includes(normalized) && !configured.has(normalized)) forwarded[normalized] = value;
   }
   return { ...forwarded, ...base };
+}
+
+/** Replay rules of each upstream protocol (cards C5-C8). */
+const REPLAY_RULES: Readonly<Record<Family, ProtocolReplayRules>> = Object.freeze({
+  anthropic: ANTHROPIC_REPLAY_RULES,
+  openai_completion: COMPLETION_REPLAY_RULES,
+  openai_responses: RESPONSES_REPLAY_RULES,
+  google_generative_ai: GOOGLE_REPLAY_RULES,
+});
+
+/** Execution's replay vocabulary (ARCH §4.1, §7). */
+export const EXECUTION_REPLAY = Object.freeze({
+  /** Provider key of an attempt without key material (bench, internal): it never
+   * equals a real key (ARCH §3), so nothing is ever owned by it. */
+  UNKEYED_PROVIDER: "",
+  PROJECT_NODE: "context.project",
+  REJECTED_NODE: "replay.rejected",
+  REJECTED_SUFFIX: " (replay rejected)",
+  REJECTED_HINT: "the provider rejected replayed thinking; set its replay policy foreignThinking to \"drop\" if it rejects carried thinking",
+});
+
+/**
+ * One upstream generation (ARCH §4.1 step 4): the attempt that actually
+ * produced it, its random turn id and the public/native call ids its client
+ * stream shows. Created before the first event is parsed; the transport seals
+ * with it, a buffered response is stamped with it.
+ */
+export interface Generation {
+  source: AssistantSource;
+  turn: string;
+  calls: PublicCallIds;
+}
+
+/** What a successful run carries for client delivery besides its value. */
+export interface GenerationValue {
+  generation?: Generation;
+}
+
+/** The generation a successful stream or response value was produced by. */
+export function generationOf(value: object): Generation | undefined {
+  return (value as GenerationValue).generation;
+}
+
+/** The generation a stamped response carries (one generation per delivered
+ * response), with its calls seeded for a fabricated stream. */
+export function responseGeneration(content: readonly ContentPart[]): Generation | undefined {
+  const binding = content.find((part): part is BindablePart => isUpstreamOutput(part) && !!part.binding && !isPendingBinding(part.binding))?.binding;
+  return binding ? { source: binding.source, turn: binding.turn, calls: new PublicCallIds(content) } : undefined;
+}
+
+/** A buffered response bound to the generation that produced it. */
+export function stampResponse<R extends Response>(response: R, generation: Generation | undefined): R {
+  return generation ? response.withSource(generation.source, generation.turn) : response;
+}
+
+/** Manual (non-adaptive) thinking: an explicit thinking-token budget. */
+function isManualThinking(level: ThinkingLevel | undefined): boolean {
+  return typeof level === "object";
+}
+
+/** The attempt's replay fields: the catalog's (card C10) when present, else
+ * derived from the resolved endpoint (provider key, D1 preset of its base URL
+ * over the defaults, one URL for both modes). */
+function replayTarget(t: ResolvedTarget & Partial<ResolvedReplayTarget>, keys: ReplayKeys | undefined): ResolvedReplayTarget {
+  return {
+    producer: t.producer ?? { protocol: t.family, model: t.upstreamModel,
+      provider: keys?.producerKey(t.providerId, t.upstream.baseUrl) ?? EXECUTION_REPLAY.UNKEYED_PROVIDER },
+    policy: t.policy ?? resolveReplayPolicy(presetReplayPolicy([t.upstream.baseUrl])),
+    urls: t.urls ?? { buffered: t.url, stream: t.url },
+  };
+}
+
+/** Key material execution needs: the opaque provider key of an attempt. */
+export type ReplayKeys = Pick<ReplayKeyring, "producerKey">;
+
+/** One projected upstream attempt (ARCH §4.1 step 3). */
+interface ProjectedAttempt {
+  egress: Request;
+  target: SendTarget & RenderTarget;
+  rules: ProtocolReplayRules;
+  generation: Generation;
 }
 
 /** Resolve a possibly-live token rate (number | getter). Default 2000. */
@@ -93,6 +191,9 @@ export interface InvokeOptions {
   /** Saved continuation durability. Claim an exact pending instance before IO
    * and publish its result before events; the controller supplies owned storage. */
   onPendingToolExecution?: (call: ToolUsePart, result?: ToolResultPart) => Promise<AttemptResult<void>>;
+  /** Key material for the opaque provider key of each attempt; absent = no
+   * attempt can own replay (bench, internal). */
+  replayKeys?: ReplayKeys;
 }
 
 /**
@@ -213,6 +314,50 @@ export class ModelService {
     return inlineUrlFiles(merged, family, this.deps.clientUrlTransport ?? this.deps.transport, opts);
   }
 
+  /**
+   * Project the unprojected history for this attempt and build its egress
+   * request (ARCH §4.1 step 3, §4.2). Runs from the original for every retry,
+   * fallback step, stage and tool round, never from a previous projection.
+   */
+  private projectAttempt(ready: Request, t: ResolvedTarget, merged: Request, step: ServiceStep,
+    opts: InvokeOptions & { timeoutMs: number }, prog: ProgressRecorder | null): ProjectedAttempt {
+    const replay = replayTarget(t, opts.replayKeys);
+    const rules = REPLAY_RULES[t.family];
+    const { data, report } = project({ ...ready.data(), messages: localToolHistory(ready.messages) },
+      { producer: replay.producer, policy: replay.policy, rules, manualThinking: isManualThinking(merged.params.thinking) });
+    prog?.record("llm", EXECUTION_REPLAY.PROJECT_NODE, `history projected for ${t.family}`, { ...report });
+    const source: AssistantSource = { ...replay.producer, ...(rules.prefixBound ? { prefixDigest: prefixDigest(data, data.messages.length) } : {}) };
+    return {
+      egress: buildRequest(t.family, data),
+      rules,
+      generation: { source, turn: newGenerationTurn(), calls: new PublicCallIds() },
+      target: {
+        thinkingParser: this.def.thinkingProcessing !== false && opts.thinkingProcessing !== false ? step.thinkingParser : undefined,
+        upstreamModel: t.upstreamModel,
+        anthropicVersion: t.anthropicVersion,
+        url: t.url,
+        urls: replay.urls,
+        replayPolicy: replay.policy,
+        headers: mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family),
+        providerMaxOutputTokens: t.providerMaxOutputTokens,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        proxy: t.upstream.proxy,
+      },
+    };
+  }
+
+  /** The attempt failure of an upstream rejection. A rejection of replayed
+   * thinking/signatures/ids is flagged for the operator and never retried on
+   * the same step; fallback steps still run and re-project (ARCH §7). */
+  private sendFailure(sent: SendFailure, t: ResolvedTarget, rules: ProtocolReplayRules, prog: ProgressRecorder | null): AttemptResult<never> {
+    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${sent.message}`, { status: sent.status });
+    const failure = withReplayRejection({ ...providerFailure(sent.body ?? sent.message), status: sent.status }, rules.isReplayRejection);
+    if (failure.replayRejected) prog?.record("error", EXECUTION_REPLAY.REJECTED_NODE, EXECUTION_REPLAY.REJECTED_HINT, { provider: t.providerName, status: sent.status });
+    return { ok: false, status: sent.status, kind: sent.kind, errorBody: sent.body, usage: sent.usage,
+      ...(failure.replayRejected ? { message: sent.message + EXECUTION_REPLAY.REJECTED_SUFFIX, retryable: false } : { message: sent.message, retryable: sent.retryable }) };
+  }
+
   async invoke(request: Request, overrides?: RequestOverrides, opts: InvokeOptions = {}): Promise<Invocation> {
     const prog = opts.progress ?? null;
     const availability = this.toolAvailability(opts);
@@ -264,18 +409,7 @@ export class ModelService {
         signal: opts.signal,
         maxTotalBytes: opts.maxAttachmentBytes ?? this.def.maxAttachmentBytes,
       });
-      const egress = buildRequest(t.family, { ...ready.data(), messages: localToolHistory(ready.messages) });
-      const target: SendTarget = {
-        thinkingParser: this.def.thinkingProcessing !== false && opts.thinkingProcessing !== false ? step.thinkingParser : undefined,
-        upstreamModel: t.upstreamModel,
-        anthropicVersion: t.anthropicVersion,
-        url: t.url,
-        headers: mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family),
-        providerMaxOutputTokens: t.providerMaxOutputTokens,
-        timeoutMs,
-        signal: opts.signal,
-        proxy: t.upstream.proxy,
-      };
+      const { egress, target, rules, generation } = this.projectAttempt(ready, t, merged, step, { ...opts, timeoutMs }, prog);
       try { validateRenderedServerTools(egress.render(target), t.family, prepared); }
       catch (error) {
         if (!(error instanceof ServerToolPreflightError)) throw error;
@@ -285,15 +419,13 @@ export class ModelService {
       prog?.record("llm", "llm.send", `request initiated to ${t.upstreamModel} (${t.providerName})`, { model: t.upstreamModel, provider: t.providerName, url: t.url });
       dispatched.add(stepIndex);
       const sent = await egress.send(this.deps.transport, target);
-      if (!sent.ok) {
-        prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${sent.message}`, { status: sent.status });
-        return { ok: false, status: sent.status, kind: sent.kind, message: sent.message, errorBody: sent.body, retryable: sent.retryable, usage: sent.usage };
-      }
+      if (!sent.ok) return this.sendFailure(sent, t, rules, prog);
       prog?.record("llm", "llm.receive", `response generated and received from ${t.upstreamModel}`, { status: 200 });
       prog?.record("llm", "llm.result", `result parsed and ready for return`, { model: t.upstreamModel });
       // When thinking processing is enabled, the wire round-trip decoded this
       // step's grammar before collection. Otherwise inline text stays untouched.
-      let response = sent.response;
+      // Bind the output to the attempt that actually produced it (ARCH §4.1 step 4).
+      let response = stampResponse(sent.response, generation);
       // Honor a "disabled" thinking level end-to-end even if the upstream ignored it.
       if (merged.params.thinking === "disabled") response = response.withoutReasoning();
       return {
@@ -324,10 +456,12 @@ export class ModelService {
     if (!inv.result.ok) return { result: { ...inv.result, usage: inv.usage ?? inv.result.usage }, attemptPath: inv.attemptPath, attempts: inv.attempts };
     const v = inv.result.value;
     const tokenRate = resolveRate(this.deps.simulatedStreamingTokenRate);
+    const generation = responseGeneration(v.response.content);
     return {
       result: {
         ok: true,
         value: {
+          ...(generation ? { generation } : {}),
           events: fabricateStream(v.response.data(), tokenRate, startedAt),
           family: v.family,
           upstreamModel: v.upstreamModel,
@@ -369,7 +503,7 @@ export class ModelService {
       return { result: error.failure(), attempts: 0, attemptPath: [] };
     }
     const dispatched = new Set<number>();
-    const { result, path } = await runSteps<StreamValue>(this.def, async (step, stepIndex) => {
+    const { result, path } = await runSteps<StreamValue & GenerationValue>(this.def, async (step, stepIndex) => {
       prog?.record("llm", "step.start", `stream step ${stepIndex + 1}: ${step.model}@${step.provider} attempt starting`);
       const res = this.deps.catalog.resolve(step.model, step.provider, request.family);
       if (!res.ok) {
@@ -406,18 +540,7 @@ export class ModelService {
         signal: opts.signal,
         maxTotalBytes: opts.maxAttachmentBytes ?? this.def.maxAttachmentBytes,
       });
-      const egress = buildRequest(t.family, { ...ready.data(), messages: localToolHistory(ready.messages) });
-      const target: SendTarget = {
-        thinkingParser: this.def.thinkingProcessing !== false && opts.thinkingProcessing !== false ? step.thinkingParser : undefined,
-        upstreamModel: t.upstreamModel,
-        anthropicVersion: t.anthropicVersion,
-        url: t.url,
-        headers: mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family),
-        providerMaxOutputTokens: t.providerMaxOutputTokens,
-        timeoutMs,
-        signal: opts.signal,
-        proxy: t.upstream.proxy,
-      };
+      const { egress, target, rules, generation } = this.projectAttempt(ready, t, merged, step, { ...opts, timeoutMs }, prog);
       try { validateRenderedServerTools(egress.withStream(true).render(target), t.family, prepared); }
       catch (error) {
         if (!(error instanceof ServerToolPreflightError)) throw error;
@@ -427,10 +550,7 @@ export class ModelService {
       prog?.record("llm", "llm.send", `stream request initiated to ${t.upstreamModel} (${t.providerName})`, { model: t.upstreamModel, provider: t.providerName, url: t.url });
       dispatched.add(stepIndex);
       const sent = await egress.relay(this.deps.transport, target);
-      if (!sent.ok) {
-        prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${sent.message}`, { status: sent.status });
-        return { ok: false, status: sent.status, kind: sent.kind, message: sent.message, errorBody: sent.body, retryable: sent.retryable, usage: sent.usage };
-      }
+      if (!sent.ok) return this.sendFailure(sent, t, rules, prog);
       prog?.record("llm", "llm.receive", `stream committed from ${t.upstreamModel} (headers received)`, { status: sent.status });
       prog?.record("llm", "llm.result", `stream events ready for relay`, { model: t.upstreamModel });
       return {
@@ -444,6 +564,7 @@ export class ModelService {
           upstreamRequest: sent.sentBody,
           serverTools: this.runtime(prepared),
           dropReasoning: merged.params.thinking === "disabled",
+          generation,
         },
       };
     }, { progress: prog, signal: opts.signal });

@@ -1,10 +1,14 @@
+import { createHash } from "node:crypto";
 import type { Family } from "../ir/params";
 import type { AnthropicVersion } from "./anthropicVersion";
 import type { ParseOptions, Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
-import type { ResponseData, StreamContext, StreamEvent } from "../ir/stream";
+import { BlockAccumulator, type BoundBlock, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
+import { isPendingBinding, type ContentPart, type Message } from "../ir/content";
+import type { CarrierRef, EnvelopeBinding } from "../envelope/types";
+import type { ReplayEnvelope, RestoreReport } from "../envelope/restore";
 import { guardToolArguments } from "../ir/toolArguments";
-import { stripForwardEnvelopes } from "./forwardEnvelope";
+import { isReservedId, replacementToolId } from "./forwardEnvelope";
 
 /**
  * Runtime registry of the format subclasses. The base Request/Response classes
@@ -13,12 +17,17 @@ import { stripForwardEnvelopes } from "./forwardEnvelope";
  * which would form an import cycle. Each format module self-registers at load;
  * `core/format/index.ts` imports every codec so the table is populated. A
  * family without a registered codec fails explicitly at dispatch.
+ *
+ * It is also the client delivery boundary of the replay pipeline (ARCH §4.1):
+ * client parsing extracts carriers and restores provenance before anything
+ * else sees the history, and every client rendering or stream replaces the
+ * producer's native tool-call ids by short public handles (ARCH §5.1, §6.5,
+ * §6.6). Native ids stay only inside the seal.
  */
 
 export interface RequestClass {
   new (data: RequestData): Request;
-  /** `opts.carriers` collects client carrier values (ARCH §6.4); card C9
-   * wires it through {@link parseRequest}. */
+  /** `opts.carriers` collects client carrier values (ARCH §6.4). */
   parse(body: Record<string, unknown>, version?: AnthropicVersion, opts?: ParseOptions): Request;
 }
 
@@ -49,9 +58,49 @@ function responseClass(family: Family): ResponseClass {
   return c;
 }
 
-/** Parse a client wire request into a canonical Request. */
+// --- client ingress: extract, then restore (ARCH §4.1 steps 1-2) -----------
+
+/** The envelope reader and the authenticated client binding of one request.
+ * A null binding never restores anything (ARCH §6.7). */
+export interface IngressReplay {
+  envelope: Pick<ReplayEnvelope, "restoreWithReport">;
+  binding: EnvelopeBinding | null;
+}
+
+export interface ParsedClientRequest {
+  request: Request;
+  /** Content-free restore counters; absent when no envelope was supplied. */
+  restore?: RestoreReport;
+}
+
+/**
+ * Parse a client wire request. The codec removes every carrier from the model
+ * input and reports the values; with `replay` they are authenticated and the
+ * history gets its original producers back, once, before any later stage can
+ * reshape it. Without `replay` (bench, internal parses) the values are only
+ * discarded.
+ */
+export function parseClientRequest(family: Family, body: Record<string, unknown>, version?: AnthropicVersion,
+  replay?: IngressReplay): ParsedClientRequest {
+  const carriers: CarrierRef[] = [];
+  const parsed = requestClass(family).parse(body, version, { carriers });
+  const request = buildRequest(family, { ...parsed.data(), messages: withoutReservedIds(parsed.messages) });
+  if (!replay) return { request };
+  const { messages, report } = replay.envelope.restoreWithReport(request.messages, carriers, replay.binding);
+  return { request: buildRequest(family, { ...request.data(), messages }), restore: report };
+}
+
+/** A reserved `hy2_` call id is never issued and never forwarded (ARCH §11.4):
+ * the call and every result referencing it get the same deterministic short id. */
+function withoutReservedIds(messages: Message[]): Message[] {
+  const id = (value: string): string => isReservedId(value) ? replacementToolId(value) : value;
+  return messages.map(m => ({ ...m, content: m.content.map(p =>
+    p.type === "tool_use" ? { ...p, id: id(p.id) } : p.type === "tool_result" ? { ...p, toolUseId: id(p.toolUseId) } : p) }));
+}
+
+/** Parse a client wire request into a canonical Request (no restore). */
 export function parseRequest(family: Family, body: Record<string, unknown>, version?: AnthropicVersion): Request {
-  return requestClass(family).parse(stripForwardEnvelopes(family, body), version);
+  return parseClientRequest(family, body, version).request;
 }
 
 /** Build an egress Request of `family` from canonical data (for sending upstream). */
@@ -64,9 +113,106 @@ export function parseResponse(family: Family, body: Record<string, unknown>): Re
   return responseClass(family).parse(body);
 }
 
-/** Build a Response of `family` from canonical data (for rendering to a client). */
+// --- short public tool-call handles (ARCH §5.1, §6.5, §6.6) ----------------
+
+/** Form of a public tool-call handle: prefix plus the leading hex characters of
+ * the SHA-256 of the producer's id (28 characters, within every target's id
+ * rules and the 40-character public-id budget). Deterministic, so a buffered
+ * render and a live stream of the same generation show the same handle. */
+export const PUBLIC_CALL_ID = Object.freeze({
+  PREFIX: "hyc_",
+  HASH: "sha256",
+  HASH_CHARS: 24,
+  ENCODING: "hex",
+});
+
+const PUBLIC_CALL_ID_FORM = new RegExp(`^${PUBLIC_CALL_ID.PREFIX}[0-9a-f]{${PUBLIC_CALL_ID.HASH_CHARS}}$`);
+
+/** The short public handle of a producer's call id; a handle maps to itself. */
+export function publicCallId(id: string): string {
+  if (PUBLIC_CALL_ID_FORM.test(id)) return id;
+  const digest = createHash(PUBLIC_CALL_ID.HASH).update(id).digest(PUBLIC_CALL_ID.ENCODING);
+  return PUBLIC_CALL_ID.PREFIX + digest.slice(0, PUBLIC_CALL_ID.HASH_CHARS);
+}
+
+/** A client call of a generation: produced upstream, neither provider- nor Hydrogen-executed. */
+function isClientCall(part: ContentPart): part is Extract<ContentPart, { type: "tool_use" }> {
+  return part.type === "tool_use" && !part.serverTool && !part.hydrogenTool;
+}
+
+/** A stamped call still showing its producer's id gets its public handle; the
+ * native id stays in `binding.call.nativeId` (sealed, never shown). */
+function publicCall<P extends ContentPart>(part: P): P {
+  if (!isClientCall(part) || !part.binding?.call || isPendingBinding(part.binding) || part.binding.call.publicId !== part.id) return part;
+  const id = publicCallId(part.id);
+  return { ...part, id, binding: { ...part.binding, call: { ...part.binding.call, publicId: id } } };
+}
+
+/**
+ * Public handle <-> native id of the calls one client stream shows. Live
+ * events register the native ids they replace; a fabricated stream of a
+ * stamped response is seeded from its bindings, since its events already carry
+ * the handles.
+ */
+export class PublicCallIds {
+  private readonly natives = new Map<string, string>();
+
+  constructor(content: readonly ContentPart[] = []) {
+    for (const part of content) {
+      const call = isClientCall(part) ? part.binding?.call : undefined;
+      if (call?.nativeId !== undefined) this.natives.set(call.publicId, call.nativeId);
+    }
+  }
+
+  /** The handle shown for `id`, remembering the native id it replaces. */
+  publicOf(id: string): string {
+    const handle = publicCallId(id);
+    if (handle !== id) this.natives.set(handle, id);
+    return handle;
+  }
+
+  /** The native id behind a shown handle (the id itself when unknown). */
+  nativeOf(id: string): string {
+    return this.natives.get(id) ?? id;
+  }
+}
+
+/** The event with its client call id mapped by `map`. */
+function mapCallEvent(ev: StreamEvent, map: (id: string) => string): StreamEvent {
+  if (ev.type === "tool_start") return { ...ev, id: map(ev.id) };
+  if (ev.type === "content_part" && isClientCall(ev.part)) return { ...ev, part: { ...ev.part, id: map(ev.part.id) } };
+  return ev;
+}
+
+/** Shows handles to the serializer while the generation's accumulator binds the
+ * native ids it must seal: each finalized call is then shown by its handle with
+ * `call = {publicId: handle, nativeId}`. */
+class PublicCallBlocks extends BlockAccumulator {
+  constructor(private readonly inner: BlockAccumulator, private readonly calls: PublicCallIds) {
+    super(() => undefined);
+  }
+
+  override accept(ev: StreamEvent): BoundBlock[] {
+    return this.inner.accept(mapCallEvent(ev, id => this.calls.nativeOf(id))).map(block => {
+      const part = publicCall({ ...block.part, binding: block.binding });
+      const { binding, ...shown } = part;
+      return { part: shown as BoundBlock["part"], binding: binding! };
+    });
+  }
+
+  override retainedOrdinals(): number[] {
+    return this.inner.retainedOrdinals();
+  }
+}
+
+async function* publicEvents(events: AsyncGenerator<StreamEvent>, calls: PublicCallIds): AsyncGenerator<StreamEvent> {
+  for await (const ev of events) yield mapCallEvent(ev, id => calls.publicOf(id));
+}
+
+/** Build a Response of `family` from canonical data (for rendering to a client).
+ * Stamped calls show their public handles. */
 export function buildResponse(family: Family, data: ResponseData): Response {
-  return new (responseClass(family))(data);
+  return new (responseClass(family))({ ...data, content: data.content.map(publicCall) });
 }
 
 /** Parse an upstream SSE stream (of `family`) into canonical events. */
@@ -74,11 +220,15 @@ export function parseStream(family: Family, readable: AsyncIterable<Buffer | str
   return guardToolArguments(responseClass(family).parseStream(readable));
 }
 
-/** Serialize canonical events into a client SSE stream (of `family`). */
+/** Serialize canonical events into a client SSE stream (of `family`). With a
+ * generation context (`ctx.blocks`) client calls show public handles, like a
+ * stamped buffered render; `calls` seeds the natives of a fabricated stream. */
 export function serializeStream(
   family: Family,
   events: AsyncGenerator<StreamEvent>,
   ctx: StreamContext,
+  calls: PublicCallIds = new PublicCallIds(),
 ): AsyncGenerator<string> {
-  return responseClass(family).serializeStream(events, ctx);
+  if (!ctx.blocks) return responseClass(family).serializeStream(events, ctx);
+  return responseClass(family).serializeStream(publicEvents(events, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
 }

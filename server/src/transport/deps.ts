@@ -6,6 +6,11 @@ import type { TokenRepo } from "../persistence/tokenRepo";
 import type { RequestLogger } from "../observability/requestLogger";
 import type { UsageMeter } from "../observability/usageMeter";
 import type { ActiveRequestRegistry } from "../observability/activeRequests";
+import type { ReplayKeyring } from "../security/replayKeys";
+import type { ReplayEnvelope } from "../core/envelope/restore";
+
+/** Replay key material and the envelope bound to it (ARCH §3, §6). */
+export interface ProxyReplay { keyring: ReplayKeyring; envelope: ReplayEnvelope }
 
 /** Everything the client-facing proxy needs, injected by the composition root. */
 export interface ProxyDeps {
@@ -14,6 +19,8 @@ export interface ProxyDeps {
   requestGate?: { acquire(): () => void };
   /** Stable server-held master/session secret used only for signed video capabilities. */
   videoSigningKey?: string;
+  /** Absent = no restore and no sealing (no private bytes on public output). */
+  replay?: ProxyReplay;
   services: ServiceRepo;
   factory: ServiceFactory;
   tokens: TokenRepo;

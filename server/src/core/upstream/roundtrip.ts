@@ -24,6 +24,12 @@ import type { RelayResult, SendResult } from "./outcome";
  * live event stream to the caller to pipe to the client.
  */
 
+/** The endpoint URL of a transport mode: Google's differs between buffered and
+ * streamed calls (ARCH §5.4); a single-URL target serves both. */
+function urlFor(target: SendTarget, streaming: boolean): string {
+  return target.urls ? (streaming ? target.urls.stream : target.urls.buffered) : target.url;
+}
+
 async function drainError(body: AsyncIterable<Buffer | string>): Promise<unknown> {
   let text = "";
   try { text = await readBoundedBody(body, MAX_ERROR_BODY_BYTES, true); }
@@ -45,7 +51,7 @@ async function drainError(body: AsyncIterable<Buffer | string>): Promise<unknown
 export async function sendBuffered(req: Request, transport: Transport, target: SendTarget): Promise<SendResult> {
   if (req.stream) {
     const sentBody = req.render(target);
-    const r = await transport.postStream(target.url, target.headers, sentBody, { timeoutMs: target.timeoutMs, signal: target.signal, proxy: target.proxy });
+    const r = await transport.postStream(urlFor(target, true), target.headers, sentBody, { timeoutMs: target.timeoutMs, signal: target.signal, proxy: target.proxy });
     if (r.status >= 200 && r.status < 300) {
       // A consumption error throws and is mapped to a retryable failure upstream.
       // Decode before collection: collection can merge text and reorder native
@@ -65,7 +71,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
   }
   // Non-streaming path: send stream=false, get a complete JSON response.
   const sentBody = req.render(target);
-  const r = await transport.postJson(target.url, target.headers, sentBody, { timeoutMs: target.timeoutMs, signal: target.signal, proxy: target.proxy });
+  const r = await transport.postJson(urlFor(target, false), target.headers, sentBody, { timeoutMs: target.timeoutMs, signal: target.signal, proxy: target.proxy });
   if (r.status >= 200 && r.status < 300) {
     const body = r.json as Record<string, unknown> | undefined;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -106,7 +112,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
 /** Return the committed live event stream for a streaming client relay. */
 export async function relayStream(req: Request, transport: Transport, target: SendTarget): Promise<RelayResult> {
   const sentBody = req.withStream(true).render(target);
-  const r = await transport.postStream(target.url, target.headers, sentBody, { timeoutMs: target.timeoutMs, signal: target.signal, proxy: target.proxy });
+  const r = await transport.postStream(urlFor(target, true), target.headers, sentBody, { timeoutMs: target.timeoutMs, signal: target.signal, proxy: target.proxy });
   if (r.status >= 200 && r.status < 300) {
     return { ok: true, status: r.status, events: decodeThinkingStream(parseStream(req.family, r.body), target.thinkingParser), sentBody };
   }
