@@ -59,3 +59,18 @@ Every change below was decided against ARCH revision 3 (`design/dsh-mode-rewrite
 | # | Test | File | Before | After | ARCH |
 |---|---|---|---|---|---|
 | W1-W6 | the six "[ST]" cases of `primary Anthropic API version selector`, `alternate endpoint version selectors` and `saving sends the chosen versions` | `web/test/providerAnthropicVersion.test.tsx` | `TYPE_VALUES` listed three protocols; the type selects now offer four, so the helper that finds a type select by its exact option set found none and `fireEvent.change` received no element. | `TYPE_VALUES` adds `google_generative_ai`. The helper still requires the exact option set; every assertion is unchanged. | 2.1 (`FAMILIES += google_generative_ai`, `web/src/types.ts`), 5.4 |
+
+### Unit S: execution stamps one generation on its buffered output (ARCH 2.2, 2.3, 4.1 step 4)
+
+Since C9, execution binds every upstream-produced part of a buffered result to the attempt that produced it: `binding = { source: { protocol, provider, model }, turn, ordinal }`. The turn is a random 128-bit hex id, the ordinal the canonical position, the model the upstream model of the winning step. These suites build their targets without the catalog keyring, so `provider` is the unkeyed placeholder `""` (never sealed, never equal to a real `p1_` key; `EXECUTION_REPLAY.UNKEYED_PROVIDER`, `server/src/execution/modelService.ts:69`). Relayed streams (`relay`, `reliable`) carry no stamp on their collected events and keep their old expectation.
+
+Each updated expectation stays an exact `toEqual`/`toContainEqual`; the new helper `stamped(parts, producer)` (`server/test/fixtures/generation.ts`) adds the binding with the exact producer and ordinal; only the random turn uses `expect.stringMatching(/^[0-9a-f]{32}$/)`.
+
+| # | Test | File | Reason | ARCH |
+|---|---|---|---|---|
+| S1-S2 | upstream-specific decoding before canonical history > uses the winning step grammar (fallback=false/true, stream=false) | `server/test/thinkingParserExecution.test.ts` | Buffered parts carry the stamp of the winning step (`harmony` primary, `r1` fallback): the fallback case proves the stamp names the attempt that succeeded, not the first step. | 4.1 step 4 |
+| S3-S6 | ... trusts native reasoning before content delivered in the same frame (reasoning_content/reasoning, json/buffered-sse) | same | Buffered parts stamped (model `m`); relay/reliable unchanged. | 2.3, 4.1 step 4 |
+| S7-S8 | thinking processing off > passes an unterminated thinking block through without parsing (json/buffered-sse) | same | Single text part stamped (model `harmony`). | 2.3 ("every assistant content kind can carry a binding") |
+| S9 | thinking processing off > keeps native reasoning fields and raw token logprobs when processing is off | same | The contained reasoning part is stamped at ordinal 0. | 2.3 |
+| S10 | thinking processing off > treats either own off or inherited off as a veto ... | same | Both branches stamped (model `m`). | 2.3 |
+| S11-S14 | thinking processing off > propagates agent off to reference/nested/hosted/inline calls ... | same | The agent's buffered result and the reused child's result are stamped (model `m`); the streamed collection is unchanged. | 2.3, 4.1 step 4 |

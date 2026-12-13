@@ -8,6 +8,10 @@ import { OpenAICompletionRequest } from "../src/core/format";
 import { collectStream } from "../src/core/ir/stream";
 import type { Catalog } from "../src/catalog/catalog";
 import type { Transport } from "../src/core/upstream/transport";
+import { stamped } from "./fixtures/generation";
+
+/** The producer execution stamps on a buffered result of upstream model `model` (ARCH 2.2, 4.1 step 4). */
+const chat = (model: string) => ({ protocol: "openai_completion", model });
 
 const pair = { open: "<|channel|>analysis<|message|>", close: "<|channel|>final<|message|>" };
 const request = () => OpenAICompletionRequest.parse({ model: "svc", messages: [{ role: "user", content: "hello" }] });
@@ -55,7 +59,7 @@ describe("upstream-specific decoding before canonical history", () => {
         const result = await service.invoke(request());
         expect(result.result.ok).toBe(true);
         if (!result.result.ok) throw Error("unexpected invocation failure");
-        expect(result.result.value.response.content).toEqual([{ type: "reasoning", text: "private" }, { type: "text", text: "answer" }]);
+        expect(result.result.value.response.content).toEqual(stamped([{ type: "reasoning", text: "private" }, { type: "text", text: "answer" }], chat(fallback ? "r1" : "harmony")));
         expect(result.result.value.response.withThinkingFormat("none").text()).toBe("answer");
       }
     });
@@ -89,7 +93,8 @@ describe("upstream-specific decoding before canonical history", () => {
         expect(collected.error).toBeUndefined();
         content = collected.data.content;
       }
-      expect(content).toEqual([{ type: "reasoning", text: "native thought" }, { type: "text", text: raw }]);
+      const expected = [{ type: "reasoning", text: "native thought" }, { type: "text", text: raw }];
+      expect(content).toEqual(mode === "json" || mode === "buffered-sse" ? stamped(expected, chat("m")) : expected);
     });
   }
 
@@ -202,7 +207,7 @@ describe("thinking processing off", () => {
       if (mode === "json" || mode === "buffered-sse") {
         const result = await service.invoke(request().withStream(mode === "buffered-sse"));
         if (!result.result.ok) throw Error(result.result.message);
-        expect(result.result.value.response.content).toEqual([{ type: "text", text: raw }]);
+        expect(result.result.value.response.content).toEqual(stamped([{ type: "text", text: raw }], chat("harmony")));
         expect(result.result.value.response.usage.totalTokens).toBe(5);
       } else {
         const result = await service.stream(request().withStream(true));
@@ -231,7 +236,7 @@ describe("thinking processing off", () => {
     const result = await new ModelService(definition, { catalog, transport: upstream }).invoke(request());
     if (!result.result.ok) throw Error(result.result.message);
     const response = result.result.value.response.withThinkingFormat(serviceThinkingFormat(definition));
-    expect(response.content).toContainEqual({ type: "reasoning", text: "native thinking" });
+    expect(response.content).toContainEqual(stamped([{ type: "reasoning", text: "native thinking" }], chat("m"))[0]);
     expect(response.logprobs).toBeDefined();
     expect(response.render("openai_completion", "svc")).toMatchObject({ choices: [{ message: { reasoning_content: "native thinking", content: "answer" } }] });
   });
@@ -242,9 +247,9 @@ describe("thinking processing off", () => {
     for (const inherited of [false, true]) {
       const result = await service.invoke(request(), undefined, { thinkingProcessing: inherited });
       if (!result.result.ok) throw Error(result.result.message);
-      expect(result.result.value.response.content).toEqual(inherited
+      expect(result.result.value.response.content).toEqual(stamped(inherited
         ? [{ type: "reasoning", text: "thought" }, { type: "text", text: "answer" }]
-        : [{ type: "text", text: "<think>thought</think>answer" }]);
+        : [{ type: "text", text: "<think>thought</think>answer" }], chat("m")));
     }
     const disabled = new ModelService({ ...definition, thinkingProcessing: false }, { catalog, transport: transport(false, "<think>thought</think>answer") });
     const result = await disabled.invoke(request(), undefined, { thinkingProcessing: true });
@@ -266,13 +271,13 @@ describe("thinking processing off", () => {
       resolver: { resolve: () => ({ ok: true, executor: kind === "nested" ? nested : kind === "hosted" ? hosted : child, isAgent: kind === "nested" }) } });
     const result = await agent.invoke(request());
     if (!result.result.ok) throw Error(result.result.message);
-    expect(result.result.value.response.content).toEqual([{ type: "text", text: raw }]);
+    expect(result.result.value.response.content).toEqual(stamped([{ type: "text", text: raw }], chat("m")));
     const stream = await agent.stream(request().withStream(true));
     if (!stream.result.ok) throw Error(stream.result.message);
     expect((await collectStream(stream.result.value.events)).data.content).toEqual([{ type: "text", text: raw }]);
     const reused = await child.invoke(request());
     if (!reused.result.ok) throw Error(reused.result.message);
-    expect(reused.result.value.response.content).toEqual([{ type: "reasoning", text: "thought" }, { type: "text", text: "answer" }]);
+    expect(reused.result.value.response.content).toEqual(stamped([{ type: "reasoning", text: "thought" }, { type: "text", text: "answer" }], chat("m")));
     expect(childDef.thinkingProcessing).toBe(true);
   });
 
