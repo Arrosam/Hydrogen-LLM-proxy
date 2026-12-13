@@ -717,8 +717,10 @@ export class ProxyController {
     const delivery = generationDelivery({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat, ...ctx.presentation }, generation, g => this.sealerFor(ctx, g));
     // The generation's blocks are captured before any presentation filter, so
     // reasoning the client does not see is still sealed for its producer.
-    const validated = delivery.observe(requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family)));
-    const events = value.dropReasoning ? withoutReasoning(validated) : validated;
+    // Reasoning dropped for a disabled thinking level is not part of the
+    // generation (as on the buffered path): it is removed before capture.
+    const checked = requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family));
+    const events = delivery.observe(value.dropReasoning ? withoutReasoning(checked) : checked);
     // Shaped BEFORE the tap, so the log records the copy the client actually
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.
