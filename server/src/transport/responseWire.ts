@@ -1,13 +1,13 @@
 import { historyItems } from "../persistence/conversationHistory";
 import type { Family } from "../core/format/family";
-import { buildResponse, serializeStream, type PublicCallIds } from "../core/format/registry";
-import { stampedBinding, type ContentPart, type Message } from "../core/ir/content";
+import { buildResponse, serializeStream, PublicCallIds } from "../core/format/registry";
+import { generationBinding, stampedBinding, type ContentPart, type Message } from "../core/ir/content";
 import type { BlockBinding } from "../core/ir/producer";
 import type { Response } from "../core/ir/response";
 import { fabricateStream } from "../core/ir/stream";
 import { withThinkingFormat, type ThinkingFormat } from "../core/ir/thinkingFormat";
 import type { WireItem } from "../persistence/responseRepo";
-import { BlockAccumulator, generationBinder, type BoundBlock, type StreamContext, type StreamEvent } from "../core/ir/stream";
+import { BlockAccumulator, generationBinder, type BindBlock, type BoundBlock, type StreamContext, type StreamEvent } from "../core/ir/stream";
 import type { ClientReplaySealer } from "../core/envelope/types";
 import { responseGeneration, type Generation } from "../execution/modelService";
 
@@ -68,6 +68,14 @@ export interface GenerationDelivery {
   observe(events: AsyncGenerator<StreamEvent>): AsyncGenerator<StreamEvent>;
 }
 
+/** The client stream delivery of a fabricated stream of stamped `content`
+ * spanning several generations: every block is bound as stamped and sealed by
+ * its own generation. */
+function stampedDelivery(base: StreamContext, content: readonly ContentPart[], sealer: ClientReplaySealer): GenerationDelivery {
+  const blocks = new PresentedBlocks(new BlockAccumulator(stampedBinder(content)), new PublicCallIds(content));
+  return { ctx: { ...base, blocks, sealer }, observe: events => blocks.observe(events) };
+}
+
 /** The client stream delivery of one generation: its block accumulator (public
  * call handles) and, when a sealer is supplied, its sealed carriers (ARCH §6.3). */
 export function generationDelivery(base: StreamContext, generation: Generation | undefined, sealerFor?: SealerFor): GenerationDelivery {
@@ -86,19 +94,19 @@ export function generationDelivery(base: StreamContext, generation: Generation |
  * and the end record covers them all.
  */
 class PresentedSealer implements ClientReplaySealer {
-  /** Captured bound blocks not sealed yet, by ordinal, in canonical order. */
-  private readonly unsealed = new Map<number, { part: ContentPart; binding: BlockBinding }>();
+  /** Captured bound blocks not sealed yet, by generation and ordinal, in canonical order. */
+  private readonly unsealed = new Map<string, { part: ContentPart; binding: BlockBinding }>();
 
   constructor(private readonly inner: ClientReplaySealer, captured: readonly ContentPart[]) {
     for (const part of captured) {
       const binding = stampedBinding(part);
-      if (binding) this.unsealed.set(binding.ordinal, { part, binding });
+      if (binding) this.unsealed.set(blockKey(binding), { part, binding });
     }
   }
 
   closeBlock(part: ContentPart, binding: BlockBinding): readonly string[] {
-    const captured = this.unsealed.get(binding.ordinal);
-    this.unsealed.delete(binding.ordinal);
+    const captured = this.unsealed.get(blockKey(binding));
+    this.unsealed.delete(blockKey(binding));
     return captured ? this.inner.closeBlock(captured.part, captured.binding) : this.inner.closeBlock(part, binding);
   }
 
@@ -108,6 +116,54 @@ class PresentedSealer implements ClientReplaySealer {
     return [...hidden.flatMap(({ part, binding }) => this.inner.closeBlock(part, binding)),
       ...this.inner.finish([...retainedOrdinals, ...hidden.map(({ binding }) => binding.ordinal)])];
   }
+}
+
+/** A block's identity across generations: its turn and ordinal. */
+function blockKey(binding: BlockBinding): string {
+  return JSON.stringify([binding.turn, binding.ordinal]);
+}
+
+/**
+ * One delivery's sealing of a response that spans several generations (the
+ * rounds of a hosted tool loop): each block is sealed by its own generation's
+ * writer and every generation gets its own end record over the blocks it
+ * sealed (ARCH §4.1 step 4, §6.1). A generation never seals another's block.
+ */
+class GenerationSealers implements ClientReplaySealer {
+  private readonly generations = new Map<string, { sealer: ClientReplaySealer | undefined; ordinals: number[] }>();
+
+  constructor(private readonly sealerFor: SealerFor) {}
+
+  closeBlock(part: ContentPart, binding: BlockBinding): readonly string[] {
+    let entry = this.generations.get(binding.turn);
+    if (!entry) {
+      entry = { sealer: this.sealerFor({ source: binding.source, turn: binding.turn, calls: new PublicCallIds() }), ordinals: [] };
+      this.generations.set(binding.turn, entry);
+    }
+    if (!entry.sealer) return [];
+    entry.ordinals.push(binding.ordinal);
+    return entry.sealer.closeBlock(part, binding);
+  }
+
+  /** Buffered delivery retains every sealed block: each generation ends over its own. */
+  finish(): readonly string[] {
+    return [...this.generations.values()].flatMap(({ sealer, ordinals }) => sealer ? sealer.finish(ordinals) : []);
+  }
+}
+
+/** The binder of a fabricated stream of stamped `content`: each block keeps
+ * the generation, turn and ordinal it was stamped with. */
+function stampedBinder(content: readonly ContentPart[]): BindBlock {
+  return (ordinal, part, replay) => {
+    const stamped = content[ordinal];
+    const binding = stamped && stamped.type === part.type ? stampedBinding(stamped) : undefined;
+    return binding && generationBinding(part, replay, binding.source, binding.turn, binding.ordinal);
+  };
+}
+
+/** The distinct generations stamped on `content`, in first-seen order. */
+function generationCount(content: readonly ContentPart[]): number {
+  return new Set(content.flatMap(part => stampedBinding(part)?.turn ?? [])).size;
 }
 
 /** The sealer of a buffered render of `presented`, a presentation copy of
@@ -132,10 +188,12 @@ export async function responseWire(captured: Response, family: Family, model: st
   const events: WireItem[] = [];
   const presented = captured.withThinkingFormat(thinkingFormat);
   const generation = responseGeneration(captured.content);
-  // Body and events are two deliveries of the same generation: each gets its own sealer.
-  const sealer = generation && sealerFor?.(generation);
+  const several = !!sealerFor && generationCount(captured.content) > 1;
+  // Body and events are two deliveries of the same generation(s): each gets its own sealer.
+  const sealer = several ? new GenerationSealers(sealerFor) : generation && sealerFor?.(generation);
   let body: WireItem = { ...presented.render(family, model, { thinkingFormat, ...(sealer ? { sealer: presentedSealer(sealer, captured, presented) } : {}) }), ...extra, id };
-  const delivery = generationDelivery({ model, thinkingFormat }, generation, sealerFor);
+  const delivery = several ? stampedDelivery({ model, thinkingFormat }, captured.content, new GenerationSealers(sealerFor))
+    : generationDelivery({ model, thinkingFormat }, generation, sealerFor);
   const shown = withThinkingFormat(delivery.observe(fabricateStream(captured.data(), Infinity)), thinkingFormat);
   for await (const frame of serializeStream(family, shown, delivery.ctx, generation?.calls)) {
     const data = frame.split("\n").filter(s => s.startsWith("data:")).map(s => s.slice(5).trimStart()).join("\n");
