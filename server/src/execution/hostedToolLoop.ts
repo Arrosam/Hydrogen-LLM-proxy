@@ -9,6 +9,7 @@ import { missingAnswerFor } from "../core/ir/answer";
 import { failureMessage, failureStatus } from "../core/proxy/errors";
 import { callService, type ServiceCall } from "./serviceCall";
 import { generationOf, stampResponse, type ModelService, type InvokeOptions } from "./modelService";
+import { publicCallId } from "../core/format/registry";
 import type { InvokeValue } from "./outcome";
 import { HostedToolOptionsSchema, type HostedToolOptions } from "./definition";
 import { callHttpTool, type HttpTool } from "./toolHttp";
@@ -21,6 +22,28 @@ import type { AttemptRecord, AttemptResult } from "./steps";
 import type { RequestOverrides } from "../core/ir/params";
 
 export type HostedEvent = { type: string; round: number; [key: string]: unknown };
+
+/** A process model event as a client may see it. */
+export type PublicModelEvent = { type: StreamEvent["type"]; [key: string]: unknown };
+
+/**
+ * The explicitly public form of a hosted process model event (ARCH §6.3, §6.6):
+ * an allowlist of presented content, never the canonical event. Replay data,
+ * upstream response ids and models, usage, native blocks and provider metadata
+ * never leave; a call shows its public handle, not its native id. Undefined =
+ * nothing public to show.
+ */
+export function publicModelEvent(event: StreamEvent): PublicModelEvent | undefined {
+  const at = "index" in event && event.index !== undefined ? { index: event.index } : {};
+  switch (event.type) {
+    case "text_delta": case "reasoning_delta": return { type: event.type, text: event.text, ...at };
+    case "text_start": case "text_stop": case "reasoning_start": case "reasoning_stop": case "tool_stop": return { type: event.type, ...at };
+    case "tool_start": return { type: event.type, index: event.index, id: publicCallId(event.id), name: event.name };
+    case "tool_args_delta": return { type: event.type, index: event.index, delta: event.delta };
+    case "finish": return { type: event.type, stopReason: event.stopReason };
+    default: return undefined;
+  }
+}
 export interface HostedContext {
   logMaxChars?: () => number;
   thinkingFormat?: ThinkingFormat;
@@ -271,7 +294,10 @@ export async function runHostedTools(
       async function* observe(): AsyncGenerator<StreamEvent> {
         for await (const event of withThinkingFormat(raw(), options.onModelEvent ? "original" : presentationFormat)) {
           if (options.onModelEvent) await options.onModelEvent(event);
-          else await emit({ type: "hydrogen.model.delta", round, event }, false);
+          else {
+            const shown = publicModelEvent(event);
+            if (shown) await emit({ type: "hydrogen.model.delta", round, event: shown }, false);
+          }
           // Presentation may hide thinking; the model's continuation still needs its signed original.
           yield* pending.splice(0); pendingBytes = 0;
         }

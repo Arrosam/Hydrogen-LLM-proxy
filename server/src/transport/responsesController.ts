@@ -312,7 +312,7 @@ export class ResponsesController {
     const releaseQuota = req.quotaLease?.retain();
     let row: StoredResponse;
     try { row = this.repo.createResponse({ id, tokenId: token.id, serviceId: this.deps.services.get(service.id) ? service.id : null, previousResponseId: previousId, conversationId, status: "queued", background: flags.background, response: initial,
-      inputItems: messagesToItems(request.messages).map(item => ({ ...item, id: item.id ?? genId("item") })), history: request.messages }, conversation?.revision, snapshot); }
+      inputItems: messagesToItems(request.messages, serviceThinkingFormat(definition)).map(item => ({ ...item, id: item.id ?? genId("item") })), history: request.messages }, conversation?.revision, snapshot); }
     catch (error) { releaseJob?.(); releaseQuota?.(); throw error; }
     const traceId = genId("req"), abort = new AbortController();
     const http = { method: req.method, path: req.url.split("?")[0]!, query: "", headers: req.headers as Record<string, unknown>, bodyPayload: this.deps.logger.capture(body) };
@@ -399,7 +399,7 @@ export class ResponsesController {
         delete extra.output; delete extra.error; delete extra.incomplete_details;
         const streamed = await live?.close();
         const wire = streamed?.body ? { body: { ...streamed.body, hydrogen: extra.hydrogen }, events: streamed.terminal }
-          : await responseWire(response, family, service.name, id, extra, serviceThinkingFormat(definition), sealerFor);
+          : await responseWire(final, family, service.name, id, extra, serviceThinkingFormat(definition), sealerFor);
         for (const event of wire.events) if (event.type === "response.completed" || event.type === "response.incomplete") event.response = wire.body;
         abort.signal.throwIfAborted();
         output = wire.body;
@@ -410,7 +410,7 @@ export class ResponsesController {
         // Unprojected bound history, stored once, apart from the sealed public output (ARCH §9.1).
         const history = storedHistory(run.history);
         const completed = this.repo.transition(id, token.id, terminalStatus, output, history,
-          conversationId ? messagesToItems(history.slice(prefix.length)) : undefined);
+          conversationId ? messagesToItems(history.slice(prefix.length), serviceThinkingFormat(definition)) : undefined);
         if (completed) {
           for (const event of terminal) this.repo.addEvent(id, token.id, event);
           if (family === "anthropic") this.repo.addEvent(id, token.id, { type: "hydrogen.response.completed", response: output });

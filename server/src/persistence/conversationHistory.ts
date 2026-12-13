@@ -2,6 +2,7 @@ import { buildRequest, buildResponse, parseClientRequest, type IngressReplay } f
 import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../core/ir/content";
 import { ZERO_USAGE } from "../core/ir/usage";
 import { LEGACY_V1 } from "../core/envelope/legacy";
+import { applyThinkingFormat, type ThinkingFormat } from "../core/ir/thinkingFormat";
 
 export type HistoryItem = Record<string, unknown>;
 
@@ -48,27 +49,44 @@ function publicPart(part: ContentPart): ContentPart {
   return shown as unknown as ContentPart;
 }
 
-/** Public wire items are a presentation, never the source of truth for replay.
- * The private snapshot retains each part with its binding (ARCH §9.1). */
-export function historyItems(messages: Message[]): HistoryItem[] {
+/** The public wire items of one presented part. */
+function publicItems(message: Message, part: ContentPart): HistoryItem[] {
+  const { source: _source, ...shownMessage } = message;
+  const shown = publicPart(part);
+  let wire: HistoryItem[];
+  if (shown.type === "reasoning") {
+    wire = historyResponse([shown]).renderSelf(RENDER_NAME).output as HistoryItem[];
+  } else {
+    try { wire = buildRequest("openai_responses", { requestedService: RENDER_NAME, messages: [{ ...shownMessage, content: [shown] }], params: {}, stream: false }).render({ upstreamModel: RENDER_NAME }).input as HistoryItem[]; }
+    catch { wire = []; } // A foreign opaque/file handle is still replayable canonically.
+  }
+  return wire.length ? wire : [{ type: "message", role: message.role, content: [] }];
+}
+
+/** A message's content as its client was shown it under `format` (ARCH §6.4,
+ * §9.1); the content array itself when the presentation changes nothing. */
+function presentedContent(message: Message, format: ThinkingFormat | undefined): ContentPart[] {
+  if (message.role !== "assistant") return message.content;
+  const presented = applyThinkingFormat(message.content, format);
+  return presented.length === message.content.length && presented.every((part, i) => part === message.content[i]) ? message.content : presented;
+}
+
+/**
+ * Public wire items are a presentation, never the source of truth for replay.
+ * The private snapshot retains each part with its binding (ARCH §9.1); the
+ * public fields show only what the service's thinking `format` delivered, never
+ * reconstructed from unrestricted canonical reasoning.
+ */
+export function historyItems(messages: Message[], format?: ThinkingFormat): HistoryItem[] {
   return messages.flatMap(message => {
-    const { source: _source, ...shownMessage } = message;
-    const items: HistoryItem[] = message.content.flatMap(part => {
-      const snapshot: Message = { ...message, content: [structuredClone(part)] };
-      const shown = publicPart(part);
-      let wire: HistoryItem[];
-      if (shown.type === "reasoning") {
-        wire = historyResponse([shown]).renderSelf(RENDER_NAME).output as HistoryItem[];
-      } else {
-        try { wire = buildRequest("openai_responses", { requestedService: RENDER_NAME, messages: [{ ...shownMessage, content: [shown] }], params: {}, stream: false }).render({ upstreamModel: RENDER_NAME }).input as HistoryItem[]; }
-        catch { wire = []; } // A foreign opaque/file handle is still replayable canonically.
-      }
-      if (!wire.length) wire = [{ type: "message", role: message.role, content: [] }];
-      return wire.map((item, i) => ({ ...item, [CANONICAL]: i === 0 ? [snapshot] : [] }));
-    });
-    if (!message.anthropic) return items;
-    // A native message is an append-only boundary, not one message per public
-    // part. Retain it exactly once so multi-block and empty turns replay intact.
+    const presented = presentedContent(message, format);
+    const reshaped = presented !== message.content;
+    const items: HistoryItem[] = presented.flatMap(part => publicItems(message, part).map((item, i) => ({ ...item,
+      [CANONICAL]: !reshaped && i === 0 ? [{ ...message, content: [structuredClone(part)] }] : [] })));
+    if (!message.anthropic && !reshaped) return items;
+    // A native message (or one whose presentation merged or hid parts) is an
+    // append-only boundary, not one message per public part. Retain it exactly
+    // once so multi-block, hidden and empty turns replay intact.
     if (!items.length) items.push({ type: "message", role: message.role, content: [] });
     return items.map((item, i) => ({ ...item, [CANONICAL]: i === 0 ? [structuredClone(message)] : [] }));
   });

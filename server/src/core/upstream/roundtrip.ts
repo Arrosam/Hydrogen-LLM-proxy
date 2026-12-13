@@ -69,7 +69,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
       // Decode before collection: collection can merge text and reorder native
       // reasoning/tool parts, erasing evidence of an interrupted inline block.
       const { data, incomplete, failure, error } = await collectStream(decodeThinkingStream(parseStream(req.family, r.body), target.thinkingParser));
-      if (failure || error) return { ok: false, status: failure?.status ?? 502, kind: "http", message: failure?.message ?? error!, retryable: failure?.retryable, usage: data.usage, sentBody };
+      if (failure || error) return { ok: false, status: failure?.status ?? 502, kind: "http", message: failure?.message ?? error!, retryable: failure?.retryable, usage: data.usage, sentBody, ...(failure ? { failure } : {}) };
       const missing = missingAnswerFor(req, data);
       if (!incomplete && missing) return { ok: false, status: 502, kind: "http", message: missing, usage: data.usage, sentBody };
       // A truncated stream (no terminal event) is a failure, not a usage-less
@@ -91,7 +91,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
     }
     if (body.error != null || (req.family === "openai_responses" && (body.status === "failed" || body.status === "cancelled" || body.status === "queued" || body.status === "in_progress"))) {
       const failure = providerFailure(body.error ?? { message: "upstream response did not complete" });
-      return { ok: false, kind: "http", ...failure, body, sentBody };
+      return { ok: false, kind: "http", ...failure, failure, body, sentBody };
     }
     if (!RESPONSE_ENVELOPE[req.family](body)) return { ok: false, status: 502, kind: "http", message: `upstream returned invalid ${req.family} response`, body, sentBody };
     let response;
@@ -99,7 +99,7 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
     catch (error) {
       // A Google body that failed in-body (a failing finishReason) carries its classified failure.
       if (!(error instanceof GoogleResponseError)) throw error;
-      return { ok: false, kind: "http", ...error.failure, body, sentBody };
+      return { ok: false, kind: "http", ...error.failure, failure: error.failure, body, sentBody };
     }
     try {
       const content = decodeThinking(response.content, target.thinkingParser, response.stopReason);

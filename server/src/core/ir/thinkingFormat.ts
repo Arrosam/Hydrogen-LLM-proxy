@@ -456,6 +456,19 @@ async function* inlineThinkTagsStream(events: AsyncGenerator<StreamEvent>): Asyn
   if (open) yield close();
 }
 
+/** What a client asked to see of readable reasoning (Google `includeThoughts`). */
+export interface ClientPresentation { includeThoughts?: boolean }
+
+/**
+ * The presentation a client receives. A client's own request to hide readable
+ * thoughts takes precedence over the service's format, so no format can turn a
+ * hidden thought into visible text (ARCH §6.4). Capture and sealing precede
+ * presentation, so hidden records still travel as companions.
+ */
+export function clientThinkingFormat(format: ThinkingFormat, presentation: ClientPresentation): ThinkingFormat {
+  return presentation.includeThoughts === false ? "none" : format;
+}
+
 /** Pure live presentation; no parsing is inferred from the output format. */
 export function withThinkingFormat(
   events: AsyncGenerator<StreamEvent>,

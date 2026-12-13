@@ -10,6 +10,11 @@ const REDACT_HEADERS = new Set([
   "x-goog-api-key",
 ]);
 
+/** Whether a header's value is a credential. */
+export function isCredentialHeader(name: string): boolean {
+  return REDACT_HEADERS.has(name.toLowerCase());
+}
+
 /**
  * Lowercase and redact credential headers, flattening array values. Used to
  * capture the full HTTP request/response headers in the log while never storing
@@ -20,7 +25,7 @@ export function redactHeaders(headers: Record<string, unknown>): Record<string, 
   for (const [k, v] of Object.entries(headers)) {
     const key = k.toLowerCase();
     const val = Array.isArray(v) ? v.join(", ") : v == null ? "" : String(v);
-    out[key] = REDACT_HEADERS.has(key) ? "[redacted]" : val;
+    out[key] = isCredentialHeader(key) ? "[redacted]" : val;
   }
   return out;
 }
