@@ -42,7 +42,7 @@ export function failureMessage(f: AttemptFailure): string {
 /** The operator log text of a failed run: the public message plus the redacted
  * upstream detail when there is one. */
 export function failureLogMessage(f: Pick<AttemptFailure, "message" | "detail">): string {
-  return f.detail ? `${f.message} (upstream: ${f.detail})` : f.message;
+  return f.detail ? `${f.message} (upstream: ${sanitizeUpstreamText(f.detail)})` : f.message;
 }
 
 /** Defense in depth for operator-visible upstream text (logs, attempt paths):

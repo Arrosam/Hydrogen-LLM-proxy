@@ -15,6 +15,7 @@ import type { Response } from "../core/ir/response";
 import type { RenderTarget } from "../core/ir/request";
 import type { ThinkingLevel } from "../core/ir/params";
 import type { ReplayKeyring } from "../security/replayKeys";
+import { sanitizeUpstreamText } from "../core/proxy/errors";
 import { PrivateValues, providerFailure, publicFailureMessage, withPublicFailures, withReplayRejection } from "../core/upstream/providerError";
 import { isCredentialHeader } from "../observability/redactor";
 import type { SendFailure } from "../core/upstream/outcome";
@@ -379,7 +380,8 @@ export class ModelService {
     const reported = sent.failure !== undefined || sent.body != null;
     const failure = withReplayRejection({ ...(sent.failure ?? providerFailure(sent.body ?? sent.message)), status: sent.status }, rules.isReplayRejection);
     const message = reported ? publicFailureMessage(failure) : sent.message;
-    const detail = reported ? values.redact(failure.message) : undefined;
+    // Known values by exact value; the token heuristic only as defense in depth.
+    const detail = reported ? sanitizeUpstreamText(values.redact(failure.message)) : undefined;
     prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${detail ?? message}`, { status: sent.status });
     if (failure.replayRejected) prog?.record("error", EXECUTION_REPLAY.REJECTED_NODE, EXECUTION_REPLAY.REJECTED_HINT, { provider: t.providerName, status: sent.status });
     return { ok: false, status: sent.status, kind: sent.kind, errorBody: values.redactJson(sent.body), usage: sent.usage, ...(detail ? { detail } : {}),
