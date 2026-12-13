@@ -30,6 +30,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
+import { isEnvelopeValue } from "../src/core/envelope/recognize";
 
 type Family = "openai_completion" | "anthropic" | "openai_responses";
 
@@ -785,16 +786,24 @@ describe("Error guessing: an Anthropic redacted block through each client", () =
   beforeAll(() => { Object.assign(upstream.opts, { thinking: false, tool: true, usage: true, redacted: true }); });
   afterAll(() => { Object.assign(upstream.opts, { redacted: false, tool: false }); });
 
-  it("an Anthropic client gets the block back verbatim", async () => {
+  // ARCH 0.2 "Raw client signatures", 6.1-6.2, 9.3: clients receive the
+  // redacted record sealed (v2), never the provider bytes and never a v1 value.
+  const redactedData = (content: Array<Record<string, unknown>>) => content.filter(b => b.type === "redacted_thinking").map(b => b.data);
+  it("an Anthropic client gets the block back in its native slot, sealed, never raw", async () => {
     const r = await convert("anthropic", "anthropic");
-    expect(r.payload).toContain("redacted_thinking");
-    expect(r.payload).toContain("OPAQUE-BYTES");
+    const data = redactedData(JSON.parse(r.payload).content);
+    expect(data).toHaveLength(1);
+    expect(isEnvelopeValue(data[0])).toBe(true);
+    expect(r.payload).not.toContain("OPAQUE-BYTES");
   });
 
-  it("a Responses client gets it wrapped, never raw", async () => {
+  it("a Responses client gets it sealed in encrypted_content, never raw and never v1", async () => {
     const r = await convert("openai_responses", "anthropic");
     expect(r.payload).not.toContain("OPAQUE-BYTES");
-    expect(r.payload).toContain("hydrogen-redacted-thinking-v1:");
+    expect(r.payload).not.toContain("hydrogen-redacted-thinking-v1:");
+    const reasoning = (JSON.parse(r.payload).output as Array<Record<string, unknown>>).filter(i => i.type === "reasoning");
+    expect(reasoning.length).toBeGreaterThan(0);
+    for (const item of reasoning) expect(isEnvelopeValue(item.encrypted_content)).toBe(true);
   });
 
   it("a Chat Completions client gets neither the bytes nor an empty thought", async () => {
@@ -806,7 +815,11 @@ describe("Error guessing: an Anthropic redacted block through each client", () =
 
   it("the same holds while streaming", async () => {
     const anth = await convert("anthropic", "anthropic", { stream: true });
-    expect(anth.payload).toContain("OPAQUE-BYTES");
+    expect(anth.payload).not.toContain("OPAQUE-BYTES");
+    const starts = anth.payload.split("\n").filter(l => l.startsWith("data: ")).map(l => JSON.parse(l.slice(6)))
+      .filter(e => e.type === "content_block_start" && e.content_block.type === "redacted_thinking");
+    expect(starts).toHaveLength(1);
+    expect(isEnvelopeValue(starts[0].content_block.data)).toBe(true);
     const chat = await convert("openai_completion", "anthropic", { stream: true });
     expect(chat.payload).not.toContain("OPAQUE-BYTES");
   });

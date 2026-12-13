@@ -18,6 +18,7 @@ import path from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
+import { isAnthropicCompanion, openCarriers, recordKinds, type SealedFor } from "./fixtures/generation";
 
 const ADMIN_PASSWORD = "tf-proxy-admin-pass";
 const THOUGHT = "The user asked for the capital. It is Paris.";
@@ -28,6 +29,8 @@ let app: FastifyInstance;
 let c: any;
 let dataDir: string;
 let secret: string;
+/** The client token: sealed carriers open only for it (ARCH 6.1). */
+let token: SealedFor;
 let upstream: http.Server;
 let baseUrl: string;
 /** "tags" = thinking inline in the content; "field" = a reasoning_content field;
@@ -183,7 +186,9 @@ beforeAll(async () => {
       },
     });
   }
-  secret = c.tokens.create({ name: "t" }).secret;
+  const created = c.tokens.create({ name: "t" });
+  secret = created.secret;
+  token = created.token;
   app = await buildApp(c);
 });
 
@@ -348,7 +353,13 @@ describe("DT: an Anthropic client, whose wire has no field to choose", () => {
 
   it("think_tags reaches this wire too: one text block carrying the tags", async () => {
     const body = (await messages("as-tags")).json() as { content: Array<Record<string, unknown>> };
-    expect(body.content).toHaveLength(1);
+    // One visible text block; the generation's replay travels in sealed
+    // companions (ARCH 6.2). Presentation applies to a copy AFTER capture
+    // (ARCH 2.5), so the folded reasoning block is still sealed: records for
+    // the reasoning and the text block plus the end record (ARCH 6.1).
+    expect(body.content.filter(b => !isAnthropicCompanion(b))).toHaveLength(1);
+    const companions = body.content.filter(isAnthropicCompanion).map(b => b.signature as string);
+    expect(recordKinds(openCarriers(c.replay.keyring, token, companions)).sort()).toEqual(["end", "reasoning", "text"]);
     expect(body.content[0].type).toBe("text");
     expect(String(body.content[0].text)).toBe(`<think>\n${THOUGHT}\n</think>\n\n${ANSWER}`);
   });
@@ -386,7 +397,13 @@ describe("native DeepSeek thinking disabled", () => {
       expect(r.statusCode).toBe(200);
       expect(lastUpstreamBody).toMatchObject({ thinking: { type: "disabled" }, reasoning_effort: "none", max_tokens: 64 });
       expect(r.payload).not.toContain(THOUGHT);
-      expect(r.payload).not.toMatch(/"(?:reasoning|reasoning_content|reasoning_details|reasoning_text)"/);
+      // No readable reasoning field. The only reasoning_details entries are the
+      // sealed Chat carriers (ARCH 6.2 row 2), and the dropped reasoning is not
+      // among the sealed records in either mode: the answer block and the end.
+      expect(r.payload).not.toMatch(/"(?:reasoning|reasoning_content|reasoning_text)"/);
+      const details = [...r.payload.matchAll(/"reasoning_details":(\[[^\]]*\])/g)].flatMap(m => JSON.parse(m[1]) as Array<Record<string, unknown>>);
+      for (const detail of details) expect(detail).toMatchObject({ type: "reasoning.encrypted", format: "hydrogen-v2" });
+      expect(recordKinds(openCarriers(c.replay.keyring, token, details.map(d => d.data as string)))).toEqual(["text", "end"]);
       if (stream) {
         expect(streamed(r.payload)).toEqual({ content: ANSWER, reasoning: "", reasoningContent: "" });
         expect(r.payload).toContain("[DONE]");

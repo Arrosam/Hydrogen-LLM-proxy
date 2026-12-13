@@ -8,6 +8,9 @@
  */
 import { expect } from "vitest";
 import { isEnvelopeValue } from "../../src/core/envelope/recognize";
+import { parseRecord, type EnvelopeRecord } from "../../src/core/envelope/records";
+import { EnvelopeCipher } from "../../src/core/envelope/seal";
+import type { ReplayKeyring } from "../../src/security/replayKeys";
 import type { ContentPart } from "../../src/core/ir/content";
 
 /** Test data class of the rewrite expectation helpers. */
@@ -57,4 +60,29 @@ export function expectSealedAnthropicContent(content: readonly Record<string, un
   expect(companions).toHaveLength(visible.length + 1);
   expect(isAnthropicCompanion(content.at(-1)!)).toBe(true);
   for (const companion of companions) expect(isEnvelopeValue(companion.signature as string)).toBe(true);
+}
+
+/** The synthetic token a test created: its row id and stored key hash. */
+export interface SealedFor { id: number; keyHash: string }
+
+/**
+ * Open carrier values with the test container's own keyring for the token that
+ * received them, the way restore does (ARCH 6.1, 6.4 step 2). Test-only: it
+ * lets a suite assert WHICH records were sealed. Every value must open.
+ */
+export function openCarriers(keyring: ReplayKeyring, token: SealedFor, values: readonly string[]): EnvelopeRecord[] {
+  const cipher = new EnvelopeCipher(keyring);
+  const binding = keyring.clientBinding(token.id, token.keyHash);
+  return values.map(value => {
+    const plaintext = cipher.open(value, binding);
+    expect(plaintext, "carrier does not open for its token").not.toBeNull();
+    const record = parseRecord(plaintext!);
+    expect(record, "carrier is not a v2 record").not.toBeNull();
+    return record!;
+  });
+}
+
+/** Kinds of the sealed records in order: a block kind, or "end". */
+export function recordKinds(records: readonly EnvelopeRecord[]): string[] {
+  return records.map(record => record.type === "block" ? record.kind : record.type);
 }
