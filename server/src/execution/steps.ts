@@ -1,5 +1,5 @@
 import { DEFAULT_IDEMPOTENCY, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_ON } from "./definition";
-import { extractUpstreamMessage, failureLogMessage, sanitizeUpstreamText } from "../core/proxy/errors";
+import { extractUpstreamMessage, sanitizeUpstreamText } from "../core/proxy/errors";
 import { serializeForLog } from "../util/logPayload";
 import type { AdvanceTrigger, BackoffConfig, RetryConfig, ServiceStep, ServiceSteps, Trigger } from "./definition";
 import type { ProgressRecorder } from "../observability/progressRecorder";
@@ -20,10 +20,7 @@ export interface AttemptFailure {
   ok: false;
   status: number; // HTTP status, or 0 for transport/timeout/config errors
   kind: FailureKind;
-  /** Public: Hydrogen's text or an upstream failure's classification. */
   message: string;
-  /** Internal, operator-only: the upstream text with the attempt's private values redacted. */
-  detail?: string;
   errorBody?: unknown;
   retryable?: boolean;
   usage?: import("../core/ir/usage").Usage;
@@ -317,7 +314,7 @@ export async function runSteps<T>(
         status: res.status,
         kind: res.kind,
         latencyMs,
-        error: failureLogMessage(res),
+        error: res.message,
         ...(res.usage ? { usage: res.usage } : {}),
         ...(upstreamError ? { upstreamError } : {}),
         ...(res.errorBody != null ? { errorBody: sanitizeUpstreamText(serializeForLog(res.errorBody, ERROR_BODY_MAX_CHARS)) } : {}),

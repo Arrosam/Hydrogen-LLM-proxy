@@ -15,8 +15,7 @@ import type { Response } from "../core/ir/response";
 import type { RenderTarget } from "../core/ir/request";
 import type { ThinkingLevel } from "../core/ir/params";
 import type { ReplayKeyring } from "../security/replayKeys";
-import { sanitizeUpstreamText } from "../core/proxy/errors";
-import { PrivateValues, providerFailure, publicFailureMessage, withPublicFailures, withReplayRejection } from "../core/upstream/providerError";
+import { PrivateValues, providerFailure, withPublicFailures, withReplayRejection } from "../core/upstream/providerError";
 import { isCredentialHeader } from "../observability/redactor";
 import type { SendFailure } from "../core/upstream/outcome";
 import { requireAnswer } from "../core/ir/answer";
@@ -371,20 +370,16 @@ export class ModelService {
    * The attempt failure of an upstream rejection. A rejection of replayed
    * thinking/signatures/ids is flagged for the operator and never retried on
    * the same step; fallback steps still run and re-project (ARCH §7).
-   * Classification reads the raw upstream text. The public message of a
-   * provider-reported failure is its classification only; the operator detail
-   * and error body keep the provider text with the attempt's private values
-   * redacted by exact value (ARCH §6.6, §7).
+   * Classification reads the raw upstream text; every surface (client error,
+   * log, attempt path, progress) receives only its reflection, with the
+   * attempt's private values removed by exact value (ARCH §6.6, §7).
    */
   private sendFailure(sent: SendFailure, t: ResolvedTarget, rules: ProtocolReplayRules, prog: ProgressRecorder | null, values: PrivateValues): AttemptResult<never> {
-    const reported = sent.failure !== undefined || sent.body != null;
     const failure = withReplayRejection({ ...(sent.failure ?? providerFailure(sent.body ?? sent.message)), status: sent.status }, rules.isReplayRejection);
-    const message = reported ? publicFailureMessage(failure) : sent.message;
-    // Known values by exact value; the token heuristic only as defense in depth.
-    const detail = reported ? sanitizeUpstreamText(values.redact(failure.message)) : undefined;
-    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${detail ?? message}`, { status: sent.status });
+    const message = values.reflect(sent.message);
+    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${message}`, { status: sent.status });
     if (failure.replayRejected) prog?.record("error", EXECUTION_REPLAY.REJECTED_NODE, EXECUTION_REPLAY.REJECTED_HINT, { provider: t.providerName, status: sent.status });
-    return { ok: false, status: sent.status, kind: sent.kind, errorBody: values.redactJson(sent.body), usage: sent.usage, ...(detail ? { detail } : {}),
+    return { ok: false, status: sent.status, kind: sent.kind, errorBody: values.redactJson(sent.body), usage: sent.usage,
       ...(failure.replayRejected ? { message: message + EXECUTION_REPLAY.REJECTED_SUFFIX, retryable: false } : { message, retryable: sent.retryable }) };
   }
 

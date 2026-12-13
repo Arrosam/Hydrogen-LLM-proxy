@@ -1,6 +1,7 @@
 import type { Family } from "../format/family";
 import { STREAM_FRAMING, type StreamFraming } from "../format/registry";
 import type { AttemptFailure } from "../../execution/steps";
+import { sanitizeUpstreamText } from "../upstream/providerError";
 
 /** Google client error envelopes and stream frames (ARCH §5.4, §7). */
 export const GOOGLE_CLIENT_ERRORS = Object.freeze({
@@ -33,39 +34,12 @@ export function failureStatus(f: AttemptFailure): number {
   return f.status >= 400 ? f.status : 502;
 }
 
-/** The public message of a failed run: Hydrogen's own text or, for an upstream
- * failure, its classification (ARCH §7). Never the upstream body. */
+/** Human-readable message for a failed run (upstream body over transport message). */
 export function failureMessage(f: AttemptFailure): string {
-  return f.message;
+  return extractUpstreamMessage(f.errorBody) ?? f.message;
 }
 
-/** The operator log text of a failed run: the public message plus the redacted
- * upstream detail when there is one. */
-export function failureLogMessage(f: Pick<AttemptFailure, "message" | "detail">): string {
-  return f.detail ? `${f.message} (upstream: ${sanitizeUpstreamText(f.detail)})` : f.message;
-}
-
-/** Defense in depth for operator-visible upstream text (logs, attempt paths):
- * an opaque-looking token -- a run of base64 characters long enough to be a
- * signature, encrypted content, key or id and mixing letters with digits -- is
- * masked. This is NOT the public boundary: clients never receive upstream text
- * (core/upstream/providerError.ts publicFailureMessage), and the attempt's known
- * private values are redacted by exact value first (PrivateValues). */
-export const UPSTREAM_TEXT_REDACTION = Object.freeze({
-  MIN_TOKEN_CHARS: 20,
-  TOKEN_CHARS: "A-Za-z0-9+/=",
-  LETTER: /[A-Za-z]/,
-  DIGIT: /[0-9]/,
-  REPLACEMENT: "[redacted]",
-});
-
-const OPAQUE_TOKEN = new RegExp(`[${UPSTREAM_TEXT_REDACTION.TOKEN_CHARS}]{${UPSTREAM_TEXT_REDACTION.MIN_TOKEN_CHARS},}`, "g");
-
-/** Upstream text as Hydrogen may reflect it to a client, log or progress feed. */
-export function sanitizeUpstreamText(text: string): string {
-  const r = UPSTREAM_TEXT_REDACTION;
-  return text.replace(OPAQUE_TOKEN, token => r.LETTER.test(token) && r.DIGIT.test(token) ? r.REPLACEMENT : token);
-}
+export { sanitizeUpstreamText, UPSTREAM_TEXT_REDACTION } from "../upstream/providerError";
 
 /** A human message from an upstream error body, sanitized for reflection. */
 export function extractUpstreamMessage(body: unknown): string | null {
@@ -73,7 +47,9 @@ export function extractUpstreamMessage(body: unknown): string | null {
   return message === null ? null : sanitizeUpstreamText(message);
 }
 
-function upstreamMessage(body: unknown): string | null {
+/** The human message of an upstream error body, unreflected: classification
+ * and boundary input only (see PrivateValues.reflect). */
+export function upstreamMessage(body: unknown): string | null {
   if (!body || typeof body !== "object") {
     return typeof body === "string" && body ? body.slice(0, 500) : null;
   }
