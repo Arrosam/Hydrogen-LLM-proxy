@@ -1,4 +1,5 @@
 import { addUsage, ZERO_USAGE } from "../core/ir/usage";
+import { sanitizeUpstreamText } from "../core/proxy/errors";
 import { buildRequest, PublicCallIds } from "../core/format/registry";
 import type { ResolvedTarget } from "../catalog/catalog";
 import { project } from "../core/context/project";
@@ -362,11 +363,13 @@ export class ModelService {
    * thinking/signatures/ids is flagged for the operator and never retried on
    * the same step; fallback steps still run and re-project (ARCH §7). */
   private sendFailure(sent: SendFailure, t: ResolvedTarget, rules: ProtocolReplayRules, prog: ProgressRecorder | null): AttemptResult<never> {
-    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${sent.message}`, { status: sent.status });
+    // Classification reads the raw upstream text; only the sanitized text is reflected (ARCH §7).
+    const message = sanitizeUpstreamText(sent.message);
+    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${message}`, { status: sent.status });
     const failure = withReplayRejection({ ...providerFailure(sent.body ?? sent.message), status: sent.status }, rules.isReplayRejection);
     if (failure.replayRejected) prog?.record("error", EXECUTION_REPLAY.REJECTED_NODE, EXECUTION_REPLAY.REJECTED_HINT, { provider: t.providerName, status: sent.status });
     return { ok: false, status: sent.status, kind: sent.kind, errorBody: sent.body, usage: sent.usage,
-      ...(failure.replayRejected ? { message: sent.message + EXECUTION_REPLAY.REJECTED_SUFFIX, retryable: false } : { message: sent.message, retryable: sent.retryable }) };
+      ...(failure.replayRejected ? { message: message + EXECUTION_REPLAY.REJECTED_SUFFIX, retryable: false } : { message, retryable: sent.retryable }) };
   }
 
   async invoke(request: Request, overrides?: RequestOverrides, opts: InvokeOptions = {}): Promise<Invocation> {
