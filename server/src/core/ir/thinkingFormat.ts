@@ -53,6 +53,15 @@ export type ThinkingParser = {
 
 const OPEN_TAG = "<think>";
 const CLOSE_TAG = "</think>";
+/** How `think_tags` presentation spells one inlined reasoning block. */
+const THINK_TAGS_PRESENTATION = Object.freeze({ OPEN: `${OPEN_TAG}\n`, CLOSE: `\n${CLOSE_TAG}\n\n` });
+
+/** The exact text `think_tags` presentation shows for one readable reasoning
+ * block, buffered or streamed; the envelope reader rebuilds it from the seal to
+ * recognize an unedited echo (ARCH §6.4). */
+export function thinkTagsText(text: string): string {
+  return THINK_TAGS_PRESENTATION.OPEN + text + THINK_TAGS_PRESENTATION.CLOSE;
+}
 const MAX_PADDING = 512;
 const SPACE = /\s/;
 const UNTERMINATED = "Upstream thinking block is unterminated";
@@ -402,7 +411,7 @@ function inlineThinkTags(content: ContentPart[]): ContentPart[] {
   let pending: string[] = [];
   for (const part of content) {
     if (part.type === "reasoning") {
-      if (!isRedactedReasoning(part) && part.text) pending.push(`${OPEN_TAG}\n${part.text}\n${CLOSE_TAG}\n\n`);
+      if (!isRedactedReasoning(part) && part.text) pending.push(thinkTagsText(part.text));
       continue;
     }
     if (pending.length) {
@@ -430,7 +439,7 @@ export function applyThinkingFormat(
 async function* inlineThinkTagsStream(events: AsyncGenerator<StreamEvent>): AsyncGenerator<StreamEvent> {
   let open = false;
   let redacted = false;
-  const close = (): StreamEvent => ({ type: "text_delta", text: `\n${CLOSE_TAG}\n\n` });
+  const close = (): StreamEvent => ({ type: "text_delta", text: THINK_TAGS_PRESENTATION.CLOSE });
   for await (const ev of events) {
     if (ev.type === "start" || ev.type === "usage") { yield ev; continue; }
     if (ev.type === "reasoning_start") {
@@ -440,7 +449,7 @@ async function* inlineThinkTagsStream(events: AsyncGenerator<StreamEvent>): Asyn
     }
     if (ev.type === "reasoning_delta") {
       if (redacted || !ev.text) continue;
-      if (!open) { open = true; yield { type: "text_delta", text: `${OPEN_TAG}\n` }; }
+      if (!open) { open = true; yield { type: "text_delta", text: THINK_TAGS_PRESENTATION.OPEN }; }
       yield { type: "text_delta", text: ev.text };
       continue;
     }

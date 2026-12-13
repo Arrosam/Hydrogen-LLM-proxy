@@ -205,3 +205,28 @@ describe("M-5: a direct carrier authenticates the public value it was supplied b
     expect(parsed.request.messages.flatMap(m => m.content).some(p => p.binding)).toBe(false);
   });
 });
+describe("M-2: an unedited think_tags echo restores its authenticated generation (ARCH 6.4)", () => {
+  for (const stream of [false, true]) {
+    it(`restores the reasoning and the answer from a ${stream ? "SSE" : "JSON"} answer, and rejects edits`, async () => {
+      state.mode = "chat";
+      const res = await call("POST", "/v1/chat/completions", { model: "svc-tags", stream, messages: [{ role: "user", content: "x" }] });
+      expect(res.status).toBe(200);
+      const assistant = stream ? chatFromSse(res.text) : JSON.parse(res.text).choices[0].message as Json;
+      expect(String(assistant.content)).toContain(V.THOUGHT);
+      const echo = (message: Json) => ({ model: "svc-tags", messages: [{ role: "user", content: "x" }, message, { role: "user", content: "y" }] });
+      const parsed = ingest("openai_completion", echo(assistant));
+      expect(parsed.restore).toMatchObject({ rejected: 0, generations: 1, restoredBlocks: 2, degradedRuns: 0 });
+      const restored = parsed.request.messages.find(m => m.role === "assistant")!.content as Json[];
+      expect(restored.map(p => [p.type, p.text])).toEqual([["reasoning", V.THOUGHT], ["text", V.ANSWER]]);
+      state.bodies = [];
+      expect((await call("POST", "/v1/chat/completions", echo(assistant))).status).toBe(200);
+      const sent = (state.bodies[0]!.messages as Json[]).find(m => m.role === "assistant")!;
+      expect(sent.content).toBe(V.ANSWER);
+      expect(sent.reasoning_content).toBe(V.THOUGHT);
+      for (const [from, to] of [[V.ANSWER, "visible answeR"], [V.THOUGHT, V.THOUGHT.toUpperCase()], ["</think>", "</thinK>"]]) {
+        const edited = ingest("openai_completion", echo({ ...assistant, content: String(assistant.content).replace(from!, to!) }));
+        expect(edited.restore).toMatchObject({ restoredBlocks: 0, degradedRuns: 1 });
+      }
+    });
+  }
+});

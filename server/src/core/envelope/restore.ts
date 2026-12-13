@@ -6,7 +6,7 @@ import { isLegacyValue, LEGACY_V1, legacyReasoningText } from "./legacy";
 import { BLOCK_KINDS, RECORD_SCHEMA, STRING_KINDS, joinFragments, parseRecord, publicValue, sameProducer, sha256, sourceOf,
   type BlockDescriptor, type BlockKind, type BlockRecord, type EndRecord, type FragmentRecord } from "./records";
 import { EnvelopeCipher, sealerFactory } from "./seal";
-import type { CarrierRef, CreateSealer, EnvelopeBinding, RestoreProvenance } from "./types";
+import type { CarrierRef, CreateSealer, EnvelopeBinding, InlinedReasoning, RestoreProvenance } from "./types";
 
 /**
  * Restore of the portable envelope (ARCH §6.4, manager ruling 3).
@@ -165,6 +165,43 @@ function resolveStrings(kind: BlockKind, parts: ContentPart[], entries: Entry[])
   return resolved;
 }
 
+/**
+ * The string kinds of a run whose readable reasoning a lossy presentation
+ * inlined into the answer text with the deterministic spelling `inline`
+ * (ARCH §6.4: `think_tags`). The public text must be exactly the canonical
+ * concatenation of each authenticated reasoning text in that spelling and each
+ * attested text block (length and digest checked), in canonical order; no
+ * public reasoning part may be present. Reasoning is rebuilt from the seal,
+ * never from the public text, so neither an edited answer nor an edited inlined
+ * thought can verify. Null on any mismatch.
+ */
+function resolvePresented(parts: ContentPart[], entries: Entry[], inline: InlinedReasoning): Map<Entry, Placed> | null {
+  if (parts.some(p => p.type === "reasoning")) return null;
+  const joined = Buffer.from(parts.flatMap(p => p.type === "text" ? [p.text] : []).join(""));
+  const out = new Map<Entry, Placed>();
+  let offset = 0;
+  for (const e of entries) {
+    if (!STRING_KINDS.includes(e.descriptor.kind)) continue;
+    const start = offset;
+    if (e.descriptor.kind === "reasoning") {
+      // A reasoning record that is missing cannot say what was inlined for it.
+      if (!e.block) { if (e.descriptor.length > 0) return null; out.set(e, { part: null, span: [start, start] }); continue; }
+      const text = e.block.text ?? "";
+      const shown = Buffer.from(text ? inline(text) : "");
+      if (!joined.subarray(offset, offset + shown.length).equals(shown)) return null;
+      offset += shown.length;
+      out.set(e, { part: { type: "reasoning", text }, span: [start, offset] });
+      continue;
+    }
+    const slice = joined.subarray(offset, offset + e.descriptor.length);
+    const text = slice.toString();
+    if (slice.length !== e.descriptor.length || !Buffer.from(text).equals(slice) || (e.block && sha256(slice) !== e.block.digest)) return null;
+    offset += slice.length;
+    out.set(e, { part: { type: "text", text }, span: [start, offset] });
+  }
+  return offset === joined.length ? out : null;
+}
+
 /** Pair discrete public parts with the attested blocks in order; null on any
  * mismatch. Absent public parts are omitted, never synthesized from a seal. */
 function resolveDiscrete(parts: ContentPart[], entries: Entry[]): Placed[] | null {
@@ -180,7 +217,7 @@ function resolveDiscrete(parts: ContentPart[], entries: Entry[]): Placed[] | nul
 }
 
 class ProvenanceRestorer {
-  constructor(private readonly cipher: EnvelopeCipher) {}
+  constructor(private readonly cipher: EnvelopeCipher, private readonly inlined: readonly InlinedReasoning[]) {}
 
   restore(messages: Message[], refs: CarrierRef[], binding: EnvelopeBinding | null): RestoreResult {
     const report = emptyReport();
@@ -328,20 +365,35 @@ class ProvenanceRestorer {
     return out;
   }
 
-  /** Map every attested entry to its rebuilt part, kind by kind; null when the
-   * run's public content is not exactly covered, or when a direct value is not
-   * associated with the public value it authenticates: a part of another kind,
-   * or one that is not the block it was supplied beside (ARCH §6.4 step 4). A
-   * companion is addressed by its authenticated descriptor only. */
+  /** Map every attested entry to its rebuilt part, kind by kind: as presented
+   * byte for byte, else as one of the deterministic lossy presentations that
+   * inlined authenticated reasoning into the answer (`think_tags`). Null when
+   * neither covers the run's public content exactly. */
   private resolve(messages: Message[], run: Run, generations: Generation[]): Map<Entry, ContentPart | null> | null {
     const entries = generations.flatMap(g => g.entries);
     const parts = run.messages.flatMap(i => messages[i]!.content);
     if (parts.some(p => !(BLOCK_KINDS as readonly string[]).includes(p.type))) return null;
+    for (const inline of [undefined, ...this.inlined]) {
+      const resolved = this.place(messages, parts, entries, inline);
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+
+  /** One reading of the run, kind by kind; null when its public content is not
+   * exactly covered, or when a direct value is not associated with the public
+   * value it authenticates: a part of another kind, or one that is not the
+   * block it was supplied beside (ARCH §6.4 step 4). A companion is addressed
+   * by its authenticated descriptor only. */
+  private place(messages: Message[], parts: ContentPart[], entries: Entry[], inline?: InlinedReasoning): Map<Entry, ContentPart | null> | null {
+    const presented = inline ? resolvePresented(parts, entries, inline) : undefined;
+    if (presented === null) return null;
     const out = new Map<Entry, ContentPart | null>();
     for (const kind of BLOCK_KINDS) {
       const kindParts = parts.filter(p => p.type === kind);
       const kindEntries = entries.filter(e => e.descriptor.kind === kind);
-      const resolved = STRING_KINDS.includes(kind) ? resolveStrings(kind, kindParts, kindEntries) : resolveDiscrete(kindParts, kindEntries);
+      const resolved = presented && STRING_KINDS.includes(kind) ? kindEntries.map(e => presented.get(e)!)
+        : STRING_KINDS.includes(kind) ? resolveStrings(kind, kindParts, kindEntries) : resolveDiscrete(kindParts, kindEntries);
       if (!resolved) return null;
       const spans = partSpans(kind, kindParts);
       for (const [i, e] of kindEntries.entries()) {
@@ -374,9 +426,12 @@ export interface ReplayEnvelope {
   restoreWithReport(messages: Message[], refs: CarrierRef[], binding: EnvelopeBinding | null): RestoreResult;
 }
 
-export function createReplayEnvelope(keyring: ReplayKeyring): ReplayEnvelope {
+/** `inlined`: the deterministic spellings in which a lossy client presentation
+ * may have inlined authenticated readable reasoning into answer text; supplied
+ * by the composition, since the envelope never imports a presentation. */
+export function createReplayEnvelope(keyring: ReplayKeyring, inlined: readonly InlinedReasoning[] = []): ReplayEnvelope {
   const cipher = new EnvelopeCipher(keyring);
-  const restorer = new ProvenanceRestorer(cipher);
+  const restorer = new ProvenanceRestorer(cipher, inlined);
   const restoreWithReport = (messages: Message[], refs: CarrierRef[], binding: EnvelopeBinding | null) =>
     restorer.restore(messages, refs, binding);
   return {

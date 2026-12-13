@@ -27,7 +27,7 @@ import type { AttemptFailure } from "../execution/steps";
 import { validateServerToolInput } from "../execution/serverTools";
 import type { StreamValue } from "../execution/outcome";
 import { isChatPipeline, serviceCategory, serviceThinkingFormat } from "../execution/definition";
-import { clientThinkingFormat, withThinkingFormat, type ClientPresentation, type ThinkingFormat } from "../core/ir/thinkingFormat";
+import { clientThinkingFormat, thinkTagsText, withThinkingFormat, type ClientPresentation, type ThinkingFormat } from "../core/ir/thinkingFormat";
 import { requireThinkingReplay, thinkingReplayError, ThinkingReplayError } from "../core/ir/thinkingReplay";
 import { requireClientToken } from "../auth/tokenAuth";
 import { genId } from "../util/ids";
@@ -53,7 +53,8 @@ export const PROXY_REPLAY = Object.freeze({
 export function proxyReplay(masterKey: Buffer | undefined): ProxyReplay | undefined {
   if (!masterKey) return undefined;
   const keyring = new ReplayKeyring(masterKey);
-  return { keyring, envelope: createReplayEnvelope(keyring) };
+  // An unedited echo of a think_tags presentation restores (ARCH §6.4).
+  return { keyring, envelope: createReplayEnvelope(keyring, [thinkTagsText]) };
 }
 
 /** What a route decides instead of the body (Google ingress, ARCH §8.1): the
