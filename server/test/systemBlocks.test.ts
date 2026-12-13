@@ -16,6 +16,7 @@
 import { describe, expect, it } from "vitest";
 import { AnthropicRequest, OpenAICompletionRequest, OpenAIResponsesRequest } from "../src/core/format";
 import { buildStageRequest } from "../src/execution/agentContext";
+import { FormatConversionError } from "../src/core/format/errors";
 import { parseService, type AgentDef } from "../src/execution/definition";
 
 const target = { upstreamModel: "up" };
@@ -91,14 +92,14 @@ describe("an override replaces the prompt completely", () => {
     expect(body.system).toEqual([CACHED_BLOCK]);
   });
 
-  it("a JSON response_format contract, which rewrites the prompt, drops them too", () => {
+  it("Decision Table UC7/AC7: rejects JSON-object mode without rewriting cached instructions", () => {
+    // User-approved no-loss policy: prompt text cannot replace enforced JSON mode.
     const req = blockRequest([CACHED_BLOCK]).withOverrides({
       responseFormat: { type: "json_object" },
     });
-    const body = AnthropicRequest.construct(req).render(target);
-    expect(typeof body.system).toBe("string");
-    expect(String(body.system)).toContain("valid JSON object");
-    expect(JSON.stringify(body.system)).not.toContain("cache_control");
+    const before = structuredClone(req.data());
+    expect(() => AnthropicRequest.construct(req).render(target)).toThrowError(FormatConversionError);
+    expect(req.data()).toEqual(before);
   });
 });
 

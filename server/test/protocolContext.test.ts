@@ -55,7 +55,8 @@ describe("EP: every ingress x egress pair crosses one canonical Request", () => 
       it(`${ingress} -> ${egress}: the user text survives the canonical hop`, () => {
         const request = parseRequest(ingress, MINIMAL[ingress]);
         expect(request.messages, `${ingress} parses into the shared canonical user turn`).toEqual([
-          { role: "user", content: [{ type: "text", text: TEXT }] },
+          // Anthropic marks its parsed turns as native, append-only history.
+          { role: "user", content: [{ type: "text", text: TEXT }], ...(ingress === "anthropic" ? { anthropic: true } : {}) },
         ]);
         const body = buildRequest(egress, request.data()).render(TARGET);
         expect(RENDERED_USER_TEXT[egress](body), `${ingress} -> ${egress} keeps the text in ${egress}'s message shape`).toBe(TEXT);

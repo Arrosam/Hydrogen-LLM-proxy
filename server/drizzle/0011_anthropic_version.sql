@@ -1,0 +1,1 @@
+ALTER TABLE `providers` ADD `anthropic_version` text;

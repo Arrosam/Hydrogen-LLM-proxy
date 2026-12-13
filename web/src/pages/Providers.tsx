@@ -8,7 +8,7 @@ import { Modal } from "../components/Modal";
 import { ModelList } from "../components/ModelList";
 import { useToast } from "../components/Toast";
 import { useI18n } from "../lib/i18n";
-import type { Provider, ProviderModels, ProviderTestResult, ProviderType, Proxy } from "../types";
+import type { AnthropicVersion, Provider, ProviderEndpoint, ProviderModels, ProviderTestResult, ProviderType, Proxy } from "../types";
 
 interface Data {
   providers: Provider[];
@@ -23,14 +23,15 @@ interface TestState {
   models: string[];
 }
 
-interface AltEndpoint { type: ProviderType; baseUrl: string }
-
 interface FormState {
   id?: number;
   name: string;
   type: ProviderType;
   baseUrl: string;
-  altEndpoints: AltEndpoint[];
+  /** Preserved until the version selector is added; editing other fields must
+   * neither clear the operator's format choice nor test a different version. */
+  anthropicVersion: AnthropicVersion | null;
+  altEndpoints: ProviderEndpoint[];
   apiKey: string;
   extraHeaders: string;
   maxOutputTokens: string;
@@ -49,6 +50,7 @@ const EMPTY: FormState = {
   name: "",
   type: "openai_completion",
   baseUrl: "",
+  anthropicVersion: null,
   altEndpoints: [],
   apiKey: "",
   extraHeaders: "",
@@ -103,7 +105,8 @@ export function Providers() {
       name: p.name,
       type: p.type,
       baseUrl: p.baseUrl,
-      altEndpoints: (p as unknown as { altEndpoints?: AltEndpoint[] | null }).altEndpoints ?? [],
+      anthropicVersion: p.anthropicVersion ?? null,
+      altEndpoints: p.altEndpoints ?? [],
       apiKey: "",
       extraHeaders: p.extraHeaders ? JSON.stringify(p.extraHeaders, null, 2) : "",
       maxOutputTokens: p.maxOutputTokens != null ? String(p.maxOutputTokens) : "",
@@ -135,7 +138,12 @@ export function Providers() {
     if (extraHeaders === "invalid") return;
     setTesting(true);
     try {
-      const payload: Record<string, unknown> = { type: form.type, baseUrl: form.baseUrl, extraHeaders };
+      const payload: Record<string, unknown> = {
+        type: form.type,
+        baseUrl: form.baseUrl,
+        anthropicVersion: form.anthropicVersion,
+        extraHeaders,
+      };
       // A blank key field on an existing provider means "keep the stored one",
       // so let the server use it rather than testing with no key at all.
       if (form.apiKey) payload.apiKey = form.apiKey;
@@ -173,6 +181,7 @@ export function Providers() {
         name: form.name,
         type: form.type,
         baseUrl: form.baseUrl,
+        anthropicVersion: form.anthropicVersion,
         extraHeaders,
         maxOutputTokens: motRaw ? Number(motRaw) : null,
         proxyId: form.proxyId ? Number(form.proxyId) : null,

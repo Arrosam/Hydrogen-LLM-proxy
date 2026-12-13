@@ -4,7 +4,7 @@ import type { ContentPart, ReasoningPart, StopReason, TextPart, ToolUsePart } fr
 import type { Usage } from "./usage";
 import type { ThinkingFormat } from "./thinkingFormat";
 import { genId, nowSeconds } from "../../util/ids";
-import { num } from "../format/wire";
+import { num, safeJsonParse } from "../format/wire";
 import type { Family } from "./params";
 import { MAX_SSE_FRAME_BYTES, MalformedStreamError, parseToolArguments, UpstreamStreamError } from "./toolArguments";
 
@@ -29,8 +29,20 @@ export type StreamEvent =
       inputTokens?: number;
       cachedInputTokens?: number;
       cacheCreationInputTokens?: number;
+      /** Initial accounting snapshot; carries provider details without an extra
+       * event before a replay/privacy guard can reject the first content block. */
+      usage?: Usage;
+      /** Same-family response metadata only; content and usage stay canonical. */
+      anthropic?: Record<string, unknown>;
     }
-  | { type: "text_delta"; text: string }
+  /** Explicit block indexes share one content namespace. Legacy producers can
+   * continue emitting unindexed deltas, which merge only while adjacent. */
+  | { type: "text_start"; index: number; part?: TextPart }
+  | { type: "text_delta"; text: string; index?: number }
+  | { type: "text_stop"; index: number }
+  | { type: "citations_delta"; index: number; citation: unknown }
+  /** A completed provider-native block; a repeated index replaces that block. */
+  | { type: "content_part"; index?: number; part: ContentPart }
   | { type: "logprobs"; value: Record<string, unknown> }
   /** Optional boundaries around reasoning deltas. Responses providers use these
    * to preserve the opaque item id/encrypted payload needed for stateless replay;
@@ -42,10 +54,10 @@ export type StreamEvent =
    * so a consumer that only watches `reasoning_delta` would see the block as
    * empty and drop it. Only a same-family replay can restore such a block; every
    * other family must discard it rather than invent text for it. */
-  | { type: "reasoning_start"; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"] }
-  | { type: "reasoning_delta"; text: string }
-  | { type: "reasoning_stop"; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"] }
-  | { type: "tool_start"; index: number; id: string; name: string; /** Wire family that produced this call; a same-family replay may emit its argument text verbatim. */ family?: Family }
+  | { type: "reasoning_start"; index?: number; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"] }
+  | { type: "reasoning_delta"; text: string; index?: number }
+  | { type: "reasoning_stop"; index?: number; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"] }
+  | { type: "tool_start"; index: number; id: string; name: string; /** Wire family that produced this call; a same-family replay may emit its argument text verbatim. */ family?: Family; anthropic?: Record<string, unknown> }
   | { type: "tool_args_delta"; index: number; delta: string }
   | { type: "tool_stop"; index: number }
   /** A provider-executed call the proxy ran itself. Distinct from `tool_start`:
@@ -60,7 +72,7 @@ export type StreamEvent =
   | { type: "usage"; usage: Usage }
   /** `incomplete` = the upstream stream ended without a proper terminal event
    * (message_stop / [DONE] / response.completed), i.e. it was truncated. */
-  | { type: "finish"; stopReason: StopReason; usage?: Usage; incomplete?: boolean; error?: string; failure?: ProviderFailure };
+  | { type: "finish"; stopReason: StopReason; usage?: Usage; incomplete?: boolean; error?: string; failure?: ProviderFailure; anthropic?: Record<string, unknown> };
 
 export interface StreamContext {
   /** Model name echoed to the client (the service name). */
@@ -199,7 +211,8 @@ export async function* tapStream(
     switch (ev.type) {
       case "start":
         acc.upstreamModel = ev.model;
-        if (ev.inputTokens != null || ev.cachedInputTokens != null || ev.cacheCreationInputTokens != null) {
+        if (ev.usage) acc.usage = { ...ev.usage, incomplete: true };
+        else if (ev.inputTokens != null || ev.cachedInputTokens != null || ev.cacheCreationInputTokens != null) {
           acc.usage = { promptTokens: ev.inputTokens ?? 0, completionTokens: 0, totalTokens: ev.inputTokens ?? 0,
             ...(ev.cachedInputTokens != null ? { cachedInputTokens: ev.cachedInputTokens } : {}),
             ...(ev.cacheCreationInputTokens != null ? { cacheCreationInputTokens: ev.cacheCreationInputTokens } : {}),
@@ -250,6 +263,8 @@ export interface ResponseData {
   stopReason: StopReason;
   usage: Usage;
   logprobs?: Record<string, unknown>;
+  /** Same-family response metadata, excluding the canonical content and usage. */
+  anthropic?: Record<string, unknown>;
 }
 
 /**
@@ -275,9 +290,9 @@ export function pruneTruncatedToolCalls(content: ContentPart[], stopReason: Stop
  *
  * Assembly keeps every block in first-seen order, the rule DSH's shared
  * `BlockAssembler` enforces: a buffered response must contain the same block
- * sequence the streaming wire showed the client. Grouping reasoning first, then
- * text, then tool calls (the previous implementation) reordered interleaved
- * content and merged text blocks that a client replays as separate wire blocks.
+ * sequence the streaming wire showed the client. Explicit provider block indexes
+ * share one namespace, so a block that arrives complete (native opaque content)
+ * is placed back at its provider position instead of being appended.
  */
 export async function collectStream(
   events: AsyncGenerator<StreamEvent>,
@@ -285,19 +300,67 @@ export async function collectStream(
   let id = genId("msg");
   let model = "";
   let created = nowSeconds();
-  const parts: ContentPart[] = [];
-  let textPart: TextPart | null = null;
-  let reasoningPart: ReasoningPart | null = null;
   let stopReason: StopReason = null;
   let usage: Usage | undefined;
   let logprobs: Record<string, unknown> | undefined;
+  let anthropic: Record<string, unknown> | undefined;
   let incomplete = true;
   let failure: ProviderFailure | undefined;
   let error: string | undefined;
+  type ContentSlot = { part: ContentPart; index?: number };
+  const slots: ContentSlot[] = [];
+  const indexed = new Map<number, ContentSlot>();
+  let currentText: TextPart | undefined;
+  let currentReasoning: ReasoningPart | undefined;
+  let reasoningOpen = false;
+  const reasoningByIndex = new Map<number, ReasoningPart>();
+  const toolByIndex = new Map<number, { part: ToolUsePart; args: string[]; family?: Family }>();
   // Server-tool calls stay addressable by id: the result half replaces the call
   // block IN PLACE, so the pair keeps the position the provider streamed it at.
-  const serverCalls = new Map<string, { input: unknown; family?: "anthropic" | "openai_responses"; name?: string; part?: ToolUsePart; resultOnly?: boolean }>();
-  const tools = new Map<number, { part: ToolUsePart; args: string; family?: Family }>();
+  // A result-only call never had a visible call block, so it has no slot.
+  const serverCalls = new Map<string, { event: Extract<StreamEvent, { type: "server_tool_start" }>; slot?: ContentSlot }>();
+
+  // Reserve positions at block start, then mutate the part as deltas arrive.
+  // Native opaque blocks may arrive only when complete: their shared provider
+  // index restores their place without hoisting all tools/reasoning before text.
+  const put = (part: ContentPart, index?: number, completed = false): ContentSlot => {
+    const existing = index == null ? undefined : indexed.get(index);
+    if (existing) { existing.part = part; return existing; }
+    const slot: ContentSlot = { part, ...(index != null ? { index } : {}) };
+    const next = completed && index != null ? slots.findIndex(s => s.index != null && s.index > index) : -1;
+    if (next < 0) slots.push(slot);
+    else slots.splice(next, 0, slot);
+    if (index != null) indexed.set(index, slot);
+    return slot;
+  };
+  const textAt = (index: number): TextPart => {
+    const part = indexed.get(index)?.part;
+    if (part?.type === "text") return part;
+    const text: TextPart = { type: "text", text: "" };
+    put(text, index);
+    return text;
+  };
+  const reasoningAt = (index?: number): ReasoningPart => {
+    let part = index == null ? currentReasoning : reasoningByIndex.get(index);
+    if (!part) {
+      part = { type: "reasoning", text: "" };
+      put(part, index);
+      if (index != null) reasoningByIndex.set(index, part);
+    }
+    return part;
+  };
+  // Signatures, redacted payloads, encrypted item ids and origins are the
+  // provider-private replay data; either boundary event may carry them.
+  const reasoningMetadata = (part: ReasoningPart, ev: Extract<StreamEvent, { type: "reasoning_start" | "reasoning_stop" }>): void => {
+    if (ev.id !== undefined) part.itemId = ev.id;
+    if (ev.origin !== undefined) part.origin = ev.origin;
+    if (ev.signature !== undefined) part.signature = ev.signature;
+    if (ev.redacted !== undefined) part.redacted = ev.redacted;
+  };
+  const closeTextAndReasoning = (): void => {
+    currentText = undefined;
+    if (!reasoningOpen) currentReasoning = undefined;
+  };
 
   for await (const ev of events) {
     switch (ev.type) {
@@ -305,90 +368,109 @@ export async function collectStream(
         id = ev.id || id;
         model = ev.model || model;
         created = ev.created || created;
-        if (ev.inputTokens != null || ev.cachedInputTokens != null || ev.cacheCreationInputTokens != null) {
+        if (ev.anthropic) anthropic = { ...anthropic, ...ev.anthropic };
+        if (ev.usage) usage = { ...ev.usage, incomplete: true };
+        else if (ev.inputTokens != null || ev.cachedInputTokens != null || ev.cacheCreationInputTokens != null) {
           usage = { promptTokens: ev.inputTokens ?? 0, completionTokens: 0, totalTokens: ev.inputTokens ?? 0,
             ...(ev.cachedInputTokens != null ? { cachedInputTokens: ev.cachedInputTokens } : {}),
             ...(ev.cacheCreationInputTokens != null ? { cacheCreationInputTokens: ev.cacheCreationInputTokens } : {}), incomplete: true };
         }
         break;
       case "server_tool_start": {
-        textPart = null;
-        reasoningPart = null;
-        const call: { input: unknown; family?: "anthropic" | "openai_responses"; name?: string; part?: ToolUsePart; resultOnly?: boolean } = { input: ev.input, family: ev.family, name: ev.name, resultOnly: ev.resultOnly };
-        if (!ev.resultOnly) {
-          const part: ToolUsePart = { type: "tool_use", id: ev.id, name: ev.name, input: ev.input, serverTool: true };
-          parts.push(part);
-          call.part = part;
-        }
-        serverCalls.set(ev.id, call);
+        closeTextAndReasoning();
+        const slot = ev.resultOnly ? undefined : put({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input, serverTool: true });
+        serverCalls.set(ev.id, { event: ev, ...(slot ? { slot } : {}) });
         break;
       }
       case "server_tool_result": {
-        textPart = null;
-        reasoningPart = null;
+        closeTextAndReasoning();
         const call = serverCalls.get(ev.id);
         serverCalls.delete(ev.id);
-        const result: ContentPart = { type: "server_tool_result", family: ev.family ?? call?.family ?? "anthropic",
-          id: ev.id, name: ev.name || call?.name || "server_tool", input: call?.input ?? {}, blockType: ev.blockType, content: ev.content,
+        const part: ContentPart = { type: "server_tool_result", family: ev.family ?? call?.event.family ?? "anthropic",
+          id: ev.id, name: ev.name || call?.event.name || "server_tool", input: call?.event.input ?? {}, blockType: ev.blockType, content: ev.content,
           ...(ev.errorCode !== undefined ? { errorCode: ev.errorCode } : {}), ...(ev.notExecuted ? { notExecuted: true } : {}),
-          ...(ev.resultOnly || call?.resultOnly ? { resultOnly: true } : {}) };
-        const at = call?.part ? parts.indexOf(call.part) : -1;
-        if (at >= 0) parts[at] = result;
-        else parts.push(result);
+          ...(ev.resultOnly || call?.event.resultOnly ? { resultOnly: true } : {}) };
+        if (call?.slot) call.slot.part = part;
+        else put(part);
         break;
       }
+      case "content_part":
+        closeTextAndReasoning();
+        put(ev.part, ev.index, true);
+        break;
       case "logprobs":
         logprobs ??= {};
         for (const [key, value] of Object.entries(ev.value)) {
           logprobs[key] = Array.isArray(value) ? [...(Array.isArray(logprobs[key]) ? logprobs[key] as unknown[] : []), ...value] : value;
         }
         break;
-      case "text_delta":
-        if (!textPart) {
-          textPart = { type: "text", text: "" };
-          parts.push(textPart);
-        }
-        textPart.text += ev.text;
+      case "text_start": {
+        closeTextAndReasoning();
+        const part: TextPart = { ...ev.part, type: "text", text: ev.part?.text ?? "",
+          ...(ev.part?.citations ? { citations: [...ev.part.citations] } : {}) };
+        put(part, ev.index);
         break;
-      case "reasoning_start":
-        textPart = null;
-        reasoningPart = { type: "reasoning", text: "", itemId: ev.id, ...(ev.origin ? { origin: ev.origin } : {}) };
+      }
+      case "text_delta": {
+        if (!reasoningOpen) currentReasoning = undefined;
+        if (ev.index != null) {
+          currentText = undefined;
+          textAt(ev.index).text += ev.text;
+        } else if (ev.text) {
+          if (!currentText) {
+            currentText = { type: "text", text: "" };
+            put(currentText);
+          }
+          currentText.text += ev.text;
+        }
+        break;
+      }
+      case "text_stop":
+        currentText = undefined;
+        break;
+      case "citations_delta": {
+        closeTextAndReasoning();
+        const part = textAt(ev.index);
+        (part.citations ??= []).push(ev.citation);
+        break;
+      }
+      case "reasoning_start": {
+        currentText = undefined;
+        currentReasoning = { type: "reasoning", text: "" };
+        reasoningOpen = true;
         // A redacted block carries its whole opaque payload here and streams no
-        // deltas; recording it at `start` is the only chance to keep it.
-        if (ev.redacted) reasoningPart.redacted = true;
-        if (ev.signature) reasoningPart.signature = ev.signature;
-        parts.push(reasoningPart);
+        // deltas; recording it at `start` is the only chance to keep it, and the
+        // block keeps its start position.
+        reasoningMetadata(currentReasoning, ev);
+        put(currentReasoning, ev.index);
+        if (ev.index != null) reasoningByIndex.set(ev.index, currentReasoning);
         break;
-      case "reasoning_delta":
-        textPart = null;
-        if (!reasoningPart) {
-          reasoningPart = { type: "reasoning", text: "" };
-          parts.push(reasoningPart);
-        }
-        reasoningPart.text += ev.text;
+      }
+      case "reasoning_delta": {
+        currentText = undefined;
+        const part = reasoningAt(ev.index);
+        part.text += ev.text;
+        if (ev.index == null) currentReasoning = part;
         break;
-      case "reasoning_stop":
-        if (!reasoningPart) {
-          reasoningPart = { type: "reasoning", text: "", itemId: ev.id, ...(ev.origin ? { origin: ev.origin } : {}) };
-          parts.push(reasoningPart);
-        }
-        if (ev.id) reasoningPart.itemId = ev.id;
-        if (ev.origin) reasoningPart.origin = ev.origin;
-        if (ev.signature) reasoningPart.signature = ev.signature;
-        if (ev.redacted) reasoningPart.redacted = true;
-        reasoningPart = null;
+      }
+      case "reasoning_stop": {
+        currentText = undefined;
+        const part = reasoningAt(ev.index);
+        reasoningMetadata(part, ev);
+        if (part === currentReasoning) { currentReasoning = undefined; reasoningOpen = false; }
         break;
+      }
       case "tool_start": {
-        textPart = null;
-        reasoningPart = null;
-        const part: ToolUsePart = { type: "tool_use", id: ev.id, name: ev.name, input: {} };
-        parts.push(part);
-        tools.set(ev.index, { part, args: "", ...(ev.family ? { family: ev.family } : {}) });
+        closeTextAndReasoning();
+        const part: ToolUsePart = { type: "tool_use", id: ev.id, name: ev.name, input: {},
+          ...(ev.anthropic ? { anthropic: ev.anthropic } : {}) };
+        toolByIndex.set(ev.index, { part, args: [], ...(ev.family ? { family: ev.family } : {}) });
+        put(part, ev.index);
         break;
       }
       case "tool_args_delta": {
-        const state = tools.get(ev.index);
-        if (state) state.args += ev.delta;
+        const tool = toolByIndex.get(ev.index);
+        if (tool) tool.args.push(ev.delta);
         break;
       }
       case "tool_stop":
@@ -404,6 +486,7 @@ export async function collectStream(
           const { incomplete: _partial, ...settled } = usage ?? {};
           usage = { ...settled, ...ev.usage };
         }
+        if (ev.anthropic) anthropic = { ...anthropic, ...ev.anthropic };
         incomplete = ev.incomplete === true || ev.error != null;
         failure = ev.failure;
         error = ev.error;
@@ -414,24 +497,31 @@ export async function collectStream(
     }
   }
 
-  // The one keep/drop decision: a truncated turn contributes no executable call.
-  const content = pruneTruncatedToolCalls(parts, stopReason);
+  // The one keep/drop decision: a truncated turn contributes no executable call,
+  // so its (possibly cut-off) argument text is never parsed.
+  const content = pruneTruncatedToolCalls(slots.map(slot => slot.part), stopReason);
   if (stopReason !== "length") {
-    for (const state of tools.values()) {
-      state.part.input = parseToolArguments(state.args === "" ? undefined : state.args);
+    for (const state of toolByIndex.values()) {
+      const args = state.args.join("");
+      // A clean finish validates strictly. A stream that ended without one is
+      // already reported incomplete; its cut-off arguments are kept as far as
+      // they parse instead of masking that outcome with a JSON error.
+      state.part.input = incomplete ? safeJsonParse(args || "{}") : parseToolArguments(args === "" ? undefined : args);
       // Keep the streamed text only when re-serializing the parsed value would
       // change it (DSH keeps raw JSON argument strings end to end). The
-      // producing family travels on the `tool_start` event, so every caller gets
-      // this without extra wiring.
-      if (state.family !== undefined && state.args !== "" && state.args !== JSON.stringify(state.part.input)) {
-        state.part.argumentsText = state.args;
+      // producing family travels on the `tool_start` event.
+      if (state.family !== undefined && args !== "" && args !== JSON.stringify(state.part.input)) {
+        state.part.argumentsText = args;
         state.part.argumentsOrigin = state.family;
       }
     }
   }
   // A reasoning block with no text, signature or redaction carries nothing the
-  // client could replay; drop it rather than emit an empty block.
-  const kept = content.filter((p) => p.type !== "reasoning" || p.text || p.signature || p.redacted);
+  // client could replay; drop it rather than emit an empty block. A present
+  // (even empty) signature is replay data and keeps the block.
+  const kept = content.filter(part =>
+    part.type !== "reasoning" || part.text || part.signature !== undefined || part.redacted,
+  );
 
   return {
     data: {
@@ -441,6 +531,7 @@ export async function collectStream(
       content: kept,
       stopReason,
       ...(logprobs ? { logprobs } : {}),
+      ...(anthropic ? { anthropic } : {}),
       usage: { ...(usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 }), ...(incomplete ? { incomplete: true } : {}) },
     },
     incomplete, failure, error,
@@ -486,6 +577,8 @@ export async function* fabricateStream(
     inputTokens: data.usage.promptTokens,
     ...(data.usage.cachedInputTokens != null ? { cachedInputTokens: data.usage.cachedInputTokens } : {}),
     ...(data.usage.cacheCreationInputTokens != null ? { cacheCreationInputTokens: data.usage.cacheCreationInputTokens } : {}),
+    ...(data.anthropic ? { anthropic: data.anthropic } : {}),
+    ...(data.usage.anthropic ? { usage: data.usage } : {}),
   };
 
   const startedAt = budgetStartedAt ?? Date.now();
@@ -503,36 +596,40 @@ export async function* fabricateStream(
     // If wait <= 0, we're ahead of schedule or caught up after jitter — emit now.
   };
 
-  let toolIndex = 0;
-  for (const p of data.content) {
+  for (const [index, p] of data.content.entries()) {
     if (p.type === "text") {
+      // Metadata belongs to the boundary; text/citations arrive once as deltas.
+      const { citations, ...part } = p;
+      yield { type: "text_start", index, part: { ...part, text: "", ...(citations ? { citations: [] } : {}) } };
       for (let i = 0; i < p.text.length; i += FAKE_STREAM_CHUNK_CHARS) {
         const piece = p.text.slice(i, i + FAKE_STREAM_CHUNK_CHARS);
-        yield { type: "text_delta", text: piece };
+        yield { type: "text_delta", index, text: piece };
         await pace(piece.length);
       }
+      for (const citation of citations ?? []) yield { type: "citations_delta", index, citation };
+      yield { type: "text_stop", index };
     } else if (p.type === "reasoning") {
       // The redacted flag and the opaque payload ride on both boundary events:
       // a same-family serializer needs them at `start` (the block's own wire
       // form carries the data up front) and the buffered collector reads them
       // back at either end.
       const redacted = p.redacted === true;
-      yield { type: "reasoning_start", id: p.itemId, origin: p.origin, ...(redacted ? { redacted: true, signature: p.signature } : {}) };
+      yield { type: "reasoning_start", index, id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}) };
       for (let i = 0; i < p.text.length; i += FAKE_STREAM_CHUNK_CHARS) {
         const piece = p.text.slice(i, i + FAKE_STREAM_CHUNK_CHARS);
-        yield { type: "reasoning_delta", text: piece };
+        yield { type: "reasoning_delta", index, text: piece };
         await pace(piece.length);
       }
-      yield { type: "reasoning_stop", id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}) };
+      yield { type: "reasoning_stop", index, id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}) };
     } else if (p.type === "tool_use" && p.serverTool) {
-      yield { type: "server_tool_start", id: p.id, name: p.name, input: p.input };
+      if (p.anthropic) yield { type: "content_part", index, part: p };
+      else yield { type: "server_tool_start", id: p.id, name: p.name, input: p.input };
     } else if (p.type === "tool_use") {
-      yield { type: "tool_start", index: toolIndex, id: p.id, name: p.name, ...(p.argumentsOrigin ? { family: p.argumentsOrigin } : {}) };
+      yield { type: "tool_start", index, id: p.id, name: p.name, ...(p.argumentsOrigin ? { family: p.argumentsOrigin } : {}), ...(p.anthropic ? { anthropic: p.anthropic } : {}) };
       // Every wire spells tool arguments as a JSON text stream, so the verbatim
       // text is valid for the family that supplied it without re-serializing.
-      yield { type: "tool_args_delta", index: toolIndex, delta: p.argumentsText ?? JSON.stringify(p.input ?? {}) };
-      yield { type: "tool_stop", index: toolIndex };
-      toolIndex++;
+      yield { type: "tool_args_delta", index, delta: p.argumentsText ?? JSON.stringify(p.input ?? {}) };
+      yield { type: "tool_stop", index };
     } else if (p.type === "server_tool_result") {
       // The call and its result arrive together: the proxy already ran the
       // tool, so there is nothing to stream in between and no client-side
@@ -541,10 +638,15 @@ export async function* fabricateStream(
       await pace(2);
       yield { type: "server_tool_result", family: p.family, id: p.id, name: p.name, blockType: p.blockType, content: p.content, ...(p.errorCode !== undefined ? { errorCode: p.errorCode } : {}), ...(p.notExecuted ? { notExecuted: true } : {}), ...(p.resultOnly ? { resultOnly: true } : {}) };
       await pace(2);
+    } else {
+      yield { type: "content_part", index, part: p };
     }
   }
   if (data.logprobs) yield { type: "logprobs", value: data.logprobs };
-  yield { type: "finish", stopReason: data.stopReason, usage: data.usage };
+  // Partial accounting can come from an earlier failed retry. It does not
+  // truncate this already-complete response or suppress the client's terminal.
+  yield { type: "finish", stopReason: data.stopReason, usage: data.usage,
+    ...(data.anthropic ? { anthropic: data.anthropic } : {}) };
 }
 
 export { num };

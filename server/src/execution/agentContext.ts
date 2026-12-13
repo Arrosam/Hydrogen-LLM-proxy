@@ -3,6 +3,7 @@ import type { Request, RequestData } from "../core/ir/request";
 import type { Response } from "../core/ir/response";
 import {
   textOf,
+  normalizeMessages,
   type ContentPart,
   type ImagePart,
   type Message,
@@ -50,32 +51,32 @@ function buildStageMessages(
   values: Map<string, Response>,
 ): Message[] {
   if (stage.input.length === 0) {
-    return request.messages.map((m) => ({ role: m.role, content: [...m.content] }));
+    return request.messages.map((m) => ({ ...m, content: [...m.content] }));
   }
   const lastUser = [...request.messages].reverse().find((m) => m.role === "user");
   const out: Message[] = [];
   for (const block of stage.input) {
     switch (block.kind) {
       case "original_conversation":
-        for (const m of request.messages) out.push({ role: m.role, content: [...m.content] });
+        for (const m of request.messages) out.push({ ...m, content: [...m.content] });
         break;
       case "text_conversation":
         for (const m of request.messages) {
           const content = m.content.filter((p) => p.type !== "image");
-          if (content.length) out.push({ role: m.role, content: [...content] });
+          if (content.length) out.push({ ...m, content: [...content] });
         }
         break;
       case "last_user":
-        if (lastUser) out.push({ role: "user", content: [...lastUser.content] });
+        if (lastUser) out.push({ ...lastUser, content: [...lastUser.content] });
         break;
       case "last_user_text": {
         const content = lastUser?.content.filter((p) => p.type === "text") ?? [];
-        if (content.length) out.push({ role: "user", content: [...content] });
+        if (content.length && lastUser) out.push({ ...lastUser, content: [...content] });
         break;
       }
       case "last_user_images": {
         const content = lastUser?.content.filter((p) => p.type === "image") ?? [];
-        if (content.length) out.push({ role: "user", content: [...content] });
+        if (content.length && lastUser) out.push({ ...lastUser, content: [...content] });
         break;
       }
       case "stage_output": {
@@ -121,14 +122,9 @@ function appendToolReference(system: string | undefined, tools: Tool[]): string 
 }
 
 function normalizeStageMessages(messages: Message[]): Message[] {
-  const out: Message[] = [];
-  for (const m of messages) {
-    if (m.content.length === 0) continue;
-    const last = out[out.length - 1];
-    if (last && last.role === m.role) last.content.push(...m.content);
-    else out.push({ role: m.role, content: [...m.content] });
-  }
-  return out;
+  // Native Anthropic boundaries (including empty turns) must survive stages,
+  // just as they do at ingress; the shared normalizer owns that distinction.
+  return normalizeMessages(messages);
 }
 
 /**
@@ -161,6 +157,7 @@ export function buildStageRequest(
   }
 
   const data: RequestData = {
+    anthropicVersion: request.anthropicVersion,
     requestedService: request.requestedService,
     system,
     // Carried, not re-derived: an Anthropic stage that runs the client's own
@@ -268,6 +265,7 @@ export function buildOcrRequest(request: Request, images: ImagePart[], ocr: Agen
     content.push(img);
   });
   const data: RequestData = {
+    anthropicVersion: request.anthropicVersion,
     requestedService: ocr.service ?? request.requestedService,
     system: ocr.prompt && ocr.prompt.trim() ? ocr.prompt : DEFAULT_OCR_PROMPT,
     messages: [{ role: "user", content }],
@@ -319,7 +317,7 @@ export function translateImagesInRequest(request: Request, results: string[]): R
     return { type: "text", text: `\n[Image ${i + 1}]\n${results[i] ?? ""}\n` };
   };
   const messages: Message[] = request.messages.map((m) => ({
-    role: m.role,
+    ...m,
     content: m.content.map((p): ContentPart => {
       if (p.type === "image") return next();
       if (p.type === "tool_result") {

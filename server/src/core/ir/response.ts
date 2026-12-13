@@ -4,6 +4,7 @@ import type { Usage } from "./usage";
 import { fabricateStream, type ResponseData, type StreamContext } from "./stream";
 import { applyThinkingFormat, type ThinkingFormat } from "./thinkingFormat";
 import { buildResponse, serializeStream } from "../format/registry";
+import { assertContentFamily } from "../format/wire";
 
 export type { ResponseData };
 
@@ -16,8 +17,8 @@ export interface RenderOptions {
 
 /**
  * Base class for a model response in canonical form -- a complete, multi-purpose
- * data object. It can render itself into ANY client wire family (a response
- * parsed from an Anthropic upstream can be delivered to an OpenAI client), tap
+ * data object. Portable content can render into any client wire family; native
+ * replay-required content rejects conversion rather than losing semantics. It can tap
  * off its text/reasoning/tool-calls for logging, strip reasoning to honor a
  * "disabled" thinking level, and fabricate a paced client stream when a buffered
  * result must be delivered to a streaming client. The three format subclasses add
@@ -32,6 +33,7 @@ export abstract class Response implements ResponseData {
   stopReason: ResponseData["stopReason"];
   usage: Usage;
   logprobs?: Record<string, unknown>;
+  anthropic?: Record<string, unknown>;
 
   constructor(data: ResponseData) {
     this.id = data.id;
@@ -41,6 +43,7 @@ export abstract class Response implements ResponseData {
     this.stopReason = data.stopReason;
     this.usage = data.usage;
     this.logprobs = data.logprobs;
+    this.anthropic = data.anthropic;
   }
 
   /** The wire family this subclass's `renderSelf` produces. */
@@ -59,6 +62,7 @@ export abstract class Response implements ResponseData {
       stopReason: this.stopReason,
       usage: this.usage,
       ...(this.logprobs ? { logprobs: this.logprobs } : {}),
+      ...(this.anthropic ? { anthropic: this.anthropic } : {}),
     };
   }
 
@@ -97,11 +101,13 @@ export abstract class Response implements ResponseData {
 
   /** Render into any client wire family (dispatched to that family's subclass). */
   render(family: Family, model: string, opts?: RenderOptions): Record<string, unknown> {
+    assertContentFamily(this.content, family);
     return buildResponse(family, this.data()).renderSelf(model, opts);
   }
 
   /** A paced client SSE stream (in `family`) fabricated from this complete response. */
   fabricate(family: Family, ctx: StreamContext): AsyncGenerator<string> {
+    assertContentFamily(this.content, family);
     return serializeStream(family, fabricateStream(this.data()), ctx);
   }
 

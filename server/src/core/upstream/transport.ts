@@ -75,6 +75,7 @@ export interface TransportStreamResult {
  * the thinking policy fit a budget under the provider's hard cap.
  */
 export interface SendTarget {
+  anthropicVersion?: import("../format/anthropicVersion").AnthropicVersion;
   /** Local wire-to-canonical decoding; never serialized into the upstream body. */
   thinkingParser?: ThinkingParser;
   upstreamModel: string;

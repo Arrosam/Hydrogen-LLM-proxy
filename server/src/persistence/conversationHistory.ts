@@ -17,18 +17,25 @@ export const MAX_HISTORY_CONTEXT_BYTES = 25 * 1024 * 1024;
 /** Public wire items are a presentation, never the source of truth for replay.
  * The private snapshot retains opaque reasoning signatures and redacted parts. */
 export function historyItems(messages: Message[]): HistoryItem[] {
-  return messages.flatMap(message => message.content.flatMap(part => {
-    const snapshot: Message = { role: message.role, content: [structuredClone(part)], ...(message.name ? { name: message.name } : {}) };
-    let wire: HistoryItem[];
-    if (part.type === "reasoning") {
-      wire = buildResponse("openai_responses", { id: "history", model: "history", created: 0, content: [part], stopReason: "stop", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } }).renderSelf("history").output as HistoryItem[];
-    } else {
-      try { wire = buildRequest("openai_responses", { requestedService: "history", messages: [snapshot], params: {}, stream: false }).render({ upstreamModel: "history" }).input as HistoryItem[]; }
-      catch { wire = []; } // A foreign opaque/file handle is still replayable canonically.
-    }
-    if (!wire.length) wire = [{ type: "message", role: message.role, content: [] }];
-    return wire.map((item, i) => ({ ...item, [CANONICAL]: i === 0 ? [snapshot] : [] }));
-  }));
+  return messages.flatMap(message => {
+    const items: HistoryItem[] = message.content.flatMap(part => {
+      const snapshot: Message = { ...message, content: [structuredClone(part)] };
+      let wire: HistoryItem[];
+      if (part.type === "reasoning") {
+        wire = buildResponse("openai_responses", { id: "history", model: "history", created: 0, content: [part], stopReason: "stop", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } }).renderSelf("history").output as HistoryItem[];
+      } else {
+        try { wire = buildRequest("openai_responses", { requestedService: "history", messages: [snapshot], params: {}, stream: false }).render({ upstreamModel: "history" }).input as HistoryItem[]; }
+        catch { wire = []; } // A foreign opaque/file handle is still replayable canonically.
+      }
+      if (!wire.length) wire = [{ type: "message", role: message.role, content: [] }];
+      return wire.map((item, i) => ({ ...item, [CANONICAL]: i === 0 ? [snapshot] : [] }));
+    });
+    if (!message.anthropic) return items;
+    // A native message is an append-only boundary, not one message per public
+    // part. Retain it exactly once so multi-block and empty turns replay intact.
+    if (!items.length) items.push({ type: "message", role: message.role, content: [] });
+    return items.map((item, i) => ({ ...item, [CANONICAL]: i === 0 ? [structuredClone(message)] : [] }));
+  });
 }
 export function publicHistoryItem(item: HistoryItem): HistoryItem {
   const result = { ...item };

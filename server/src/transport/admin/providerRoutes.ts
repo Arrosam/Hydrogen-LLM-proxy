@@ -4,11 +4,13 @@ import { requireAdmin } from "../../auth/authorization";
 import { discoverModels, MAX_DISCOVERED_MODELS, MAX_MODEL_ID_LENGTH } from "../../catalog/modelDiscovery";
 import type { Container } from "../../composition/container";
 import { FAMILIES } from "../../core/ir/params";
+import { ANTHROPIC_VERSIONS } from "../../core/format/anthropicVersion";
 import { idParam, parse } from "../../util/validate";
 
 // --- providers --------------------------------------------------------------
 
 const TypeSchema = z.enum(FAMILIES);
+const AnthropicVersionSchema = z.enum(ANTHROPIC_VERSIONS).nullable().optional();
 const HeadersSchema = z.record(z.string(), z.string()).nullable().optional();
 const BaseUrlSchema = z
   .string()
@@ -22,11 +24,16 @@ const AvailableModelsSchema = z
   .max(MAX_DISCOVERED_MODELS)
   .optional();
 
-const AltEndpointsSchema = z.array(z.object({ type: TypeSchema, baseUrl: BaseUrlSchema })).max(4).nullable().optional();
+const AltEndpointsSchema = z.array(z.object({
+  type: TypeSchema,
+  baseUrl: BaseUrlSchema,
+  anthropicVersion: AnthropicVersionSchema,
+})).max(4).nullable().optional();
 const ProviderCreate = z.object({
   name: z.string().min(1).max(120),
   type: TypeSchema,
   baseUrl: BaseUrlSchema,
+  anthropicVersion: AnthropicVersionSchema,
   altEndpoints: AltEndpointsSchema,
   apiKey: z.string().nullable().optional(),
   extraHeaders: HeadersSchema,
@@ -40,6 +47,7 @@ const ProviderUpdate = z.object({
   name: z.string().min(1).max(120).optional(),
   type: TypeSchema.optional(),
   baseUrl: BaseUrlSchema.optional(),
+  anthropicVersion: AnthropicVersionSchema,
   altEndpoints: AltEndpointsSchema,
   apiKey: z.string().nullable().optional(),
   extraHeaders: HeadersSchema,
@@ -60,6 +68,7 @@ const ProviderTest = z.object({
   id: z.number().int().positive().optional(),
   type: TypeSchema,
   baseUrl: BaseUrlSchema,
+  anthropicVersion: AnthropicVersionSchema,
   apiKey: z.string().nullable().optional(),
   extraHeaders: HeadersSchema,
   /** Test through this saved proxy. Omitted on an existing provider = the one
@@ -119,7 +128,7 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
   app.post("/test", async (req, reply) => {
     const parsed = parse(ProviderTest, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
-    const { id, type, baseUrl, apiKey, extraHeaders, proxyId } = parsed.data;
+    const { id, type, baseUrl, anthropicVersion, apiKey, extraHeaders, proxyId } = parsed.data;
     let key = apiKey ?? null;
     const stored = id !== undefined ? c.providers.get(id) : undefined;
     if (apiKey === undefined && id !== undefined) {
@@ -136,7 +145,7 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
     const selectedProxyId = proxyId !== undefined ? proxyId : stored?.proxyId ?? null;
     if (selectedProxyId !== null && !requireAdmin(req, reply, "test through an egress proxy")) return reply;
     const proxy = c.proxies.forProvider(selectedProxyId);
-    const target = { type, baseUrl, apiKey: key, extraHeaders: extraHeaders ?? null };
+    const target = { type, baseUrl, anthropicVersion, apiKey: key, extraHeaders: extraHeaders ?? null };
     // A non-admin chooses the destination here, so their probe gets the strict
     // policy for caller-supplied URLs (and, per the check above, never a proxy);
     // only an admin tests under the operator's own policy.

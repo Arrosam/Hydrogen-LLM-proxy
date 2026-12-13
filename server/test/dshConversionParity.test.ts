@@ -92,6 +92,7 @@ describe("A. a max-tokens finish drops every tool call", () => {
       eventFrame("message_start", { message: { id: "msg_1", model: "up", usage: { input_tokens: 1, output_tokens: 0 } } }),
       eventFrame("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
       eventFrame("content_block_delta", { index: 0, delta: { type: "text_delta", text: CHAT_TEXT } }),
+      eventFrame("content_block_stop", { index: 0 }),
       eventFrame("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "lookup", input: {} } }),
       eventFrame("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: '{"a":' } }),
       eventFrame("content_block_stop", { index: 1 }),

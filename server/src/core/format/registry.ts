@@ -1,4 +1,5 @@
 import type { Family } from "../ir/params";
+import type { AnthropicVersion } from "./anthropicVersion";
 import type { Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
 import type { ResponseData, StreamContext, StreamEvent } from "../ir/stream";
@@ -14,7 +15,7 @@ import { guardToolArguments } from "../ir/toolArguments";
 
 export interface RequestClass {
   new (data: RequestData): Request;
-  parse(body: Record<string, unknown>): Request;
+  parse(body: Record<string, unknown>, version?: AnthropicVersion): Request;
 }
 
 export interface ResponseClass {
@@ -45,8 +46,8 @@ function responseClass(family: Family): ResponseClass {
 }
 
 /** Parse a client wire request into a canonical Request. */
-export function parseRequest(family: Family, body: Record<string, unknown>): Request {
-  return requestClass(family).parse(body);
+export function parseRequest(family: Family, body: Record<string, unknown>, version?: AnthropicVersion): Request {
+  return requestClass(family).parse(body, version);
 }
 
 /** Build an egress Request of `family` from canonical data (for sending upstream). */

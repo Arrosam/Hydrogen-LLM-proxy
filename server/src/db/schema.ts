@@ -3,6 +3,8 @@ import { integer, sqliteTable, text, uniqueIndex, index } from "drizzle-orm/sqli
 import type { Message } from "../core/ir/content";
 import type { HttpTool } from "../execution/toolHttp";
 import type { EncryptedBlob } from "../security/crypto";
+import { ANTHROPIC_VERSIONS } from "../core/format/anthropicVersion";
+import type { ProviderEndpointConfig } from "../core/upstream/endpoints";
 
 /** Epoch-millis timestamp column defaulting to "now" at the DB level. */
 const createdAt = () =>
@@ -66,6 +68,8 @@ export const providers = sqliteTable(
     name: text("name").notNull(),
     type: text("type", { enum: ["openai_completion", "openai_responses", "anthropic"] }).notNull(),
     baseUrl: text("base_url").notNull(),
+    /** Operator-selected Anthropic wire version. Null retains legacy behavior. */
+    anthropicVersion: text("anthropic_version", { enum: ANTHROPIC_VERSIONS }),
     keyCiphertext: text("key_ciphertext"),
     keyIv: text("key_iv"),
     keyTag: text("key_tag"),
@@ -74,7 +78,7 @@ export const providers = sqliteTable(
     /** Additional wire-format endpoints this provider serves, beyond the
      * primary `type`+`baseUrl` (e.g. the same gateway exposing both Chat
      * Completions and Responses). Same API key and extra headers apply. */
-    altEndpoints: text("alt_endpoints", { mode: "json" }).$type<Array<{ type: "openai_completion" | "openai_responses" | "anthropic"; baseUrl: string }>>(),
+    altEndpoints: text("alt_endpoints", { mode: "json" }).$type<ProviderEndpointConfig[]>(),
     /** Optional hard cap on the max output tokens this provider accepts; the
      * thinking policy fits budgets under it so a request is never rejected. */
     maxOutputTokens: integer("max_output_tokens"),

@@ -1,10 +1,17 @@
 import { familyForProviderType, type ProviderType } from "../format/family";
+import { DEFAULT_ANTHROPIC_VERSION, parseAnthropicVersion, type AnthropicVersion } from "../format/anthropicVersion";
 import type { EgressProxy } from "./egress/types";
 
-/** A materialized provider (decrypted key) ready to be called upstream. */
-export interface UpstreamProvider {
+/** Operator-owned wire configuration for a primary or alternate endpoint. */
+export interface ProviderEndpointConfig {
   type: ProviderType;
   baseUrl: string;
+  /** Unset/null keeps the legacy format; extra headers never select a version. */
+  anthropicVersion?: AnthropicVersion | null;
+}
+
+/** A materialized provider (decrypted key) ready to be called upstream. */
+export interface UpstreamProvider extends ProviderEndpointConfig {
   apiKey: string | null;
   extraHeaders?: Record<string, string> | null;
   /**
@@ -21,27 +28,24 @@ export interface UpstreamProvider {
   proxy?: EgressProxy | null;
 }
 
-export const ANTHROPIC_VERSION = "2023-06-01";
+/** Backward-compatible name for the version used by unconfigured endpoints. */
+export const ANTHROPIC_VERSION = DEFAULT_ANTHROPIC_VERSION;
 
 /** One endpoint a provider serves, with its position in the provider's list. */
-export interface ProviderEndpoint {
+export interface ProviderEndpoint extends ProviderEndpointConfig {
   /** 0 = the primary endpoint, 1..n = the declared alternates, in order. The
    * index is stable for a given provider row, so it can be handed to a client
    * (video job ids) and resolved back to the same endpoint on a later request. */
   index: number;
-  type: ProviderType;
-  baseUrl: string;
 }
 
-/** Every endpoint a provider serves: its primary first, then its alternates. */
-export function providerEndpoints(p: {
-  type: ProviderType;
-  baseUrl: string;
-  altEndpoints?: Array<{ type: ProviderType; baseUrl: string }> | null;
+/** Every endpoint carries only its own version; alternates never inherit it. */
+export function providerEndpoints(p: ProviderEndpointConfig & {
+  altEndpoints?: ProviderEndpointConfig[] | null;
 }): ProviderEndpoint[] {
   return [
-    { index: 0, type: p.type, baseUrl: p.baseUrl },
-    ...(p.altEndpoints ?? []).map((e, i) => ({ index: i + 1, type: e.type, baseUrl: e.baseUrl })),
+    { index: 0, type: p.type, baseUrl: p.baseUrl, anthropicVersion: p.anthropicVersion },
+    ...(p.altEndpoints ?? []).map((e, i) => ({ index: i + 1, type: e.type, baseUrl: e.baseUrl, anthropicVersion: e.anthropicVersion })),
   ];
 }
 
@@ -136,10 +140,14 @@ export function buildHeaders(p: UpstreamProvider, extra?: Record<string, string>
   }
   if (familyForProviderType(p.type) === "anthropic") {
     if (p.apiKey) headers["x-api-key"] = p.apiKey;
-    headers["anthropic-version"] = ANTHROPIC_VERSION;
   } else if (p.apiKey) {
     headers["authorization"] = `Bearer ${p.apiKey}`;
   }
   if (extra) for (const [k, v] of Object.entries(extra)) headers[k.toLowerCase()] = v;
+  // Version is an operator-owned format choice, never a custom/client header.
+  // Unset still wins over old ignored extraHeaders, retaining legacy behavior.
+  if (familyForProviderType(p.type) === "anthropic") {
+    headers["anthropic-version"] = parseAnthropicVersion(p.anthropicVersion);
+  }
   return headers;
 }

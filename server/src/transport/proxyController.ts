@@ -4,6 +4,8 @@ import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { Family } from "../core/format/family";
 import { parseRequest, serializeStream } from "../core/format/registry";
+import { parseAnthropicVersion } from "../core/format/anthropicVersion";
+import { FormatConversionError } from "../core/format/errors";
 import { buildErrorBody, buildErrorFrame, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
 import {
   newAccumulator,
@@ -276,9 +278,11 @@ export class ProxyController {
     let request;
     try {
       validateServerToolInput(body, ingress);
-      request = parseRequest(ingress, body);
-    } catch {
-      return this.replyError(reply, ingress, 400, "Invalid request body.");
+      request = parseRequest(ingress, body, ingress === "anthropic" ? parseAnthropicVersion(req.headers["anthropic-version"]) : undefined);
+    } catch (error) {
+      // Conversion validators emit field-level, content-free descriptions. Do
+      // not reflect arbitrary parser exceptions or raw client/provider payloads.
+      return this.replyError(reply, ingress, 400, error instanceof FormatConversionError ? error.message : "Invalid request body.");
     }
     body = null;
 
@@ -424,8 +428,8 @@ export class ProxyController {
       // than silently falling back to original and leaking hidden thinking.
       const replayError = thinkingReplayError(value.response.content, thinkingFormat, value.family);
       const shapedResponse = replayError ? value.response : value.response.withThinkingFormat(thinkingFormat);
-      const responseError = replayError ?? missingAnswerReason(value.response.content, value.response.stopReason) ??
-        missingAnswerReason(shapedResponse.content, shapedResponse.stopReason);
+      const responseError = replayError ?? missingAnswerReason(value.response.content, value.response.stopReason, request.family === "anthropic" && request.params.maxTokens === 0) ??
+        missingAnswerReason(shapedResponse.content, shapedResponse.stopReason, request.family === "anthropic" && request.params.maxTokens === 0);
       const responseStatus = replayError ? 400 : responseError ? 502 : 200;
       const clientBody = responseError ? buildErrorBody(ingress, responseStatus, responseError)
         : shapedResponse.render(ingress, serviceName, { thinkingFormat });

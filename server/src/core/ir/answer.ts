@@ -9,10 +9,17 @@ function missingAnswer(hasAnswer: boolean, hasThinking: boolean, stop: StopReaso
     : "upstream returned no answer or tool call";
 }
 
+/** Native blocks and local/client calls are actionable; thinking alone is not. */
+function contentHasAnswer(part: ContentPart): boolean {
+  return part.type === "tool_use" || part.type === "server_tool_result" ||
+    part.type === "opaque" && part.required === true || part.type === "text" && part.text.trim().length > 0;
+}
+
 /** A tool-only response is actionable. Thinking alone is not a final answer. */
-export function missingAnswerReason(content: ContentPart[], stop: StopReason): string | undefined {
+export function missingAnswerReason(content: ContentPart[], stop: StopReason, prewarm = false): string | undefined {
+  if (prewarm && content.length === 0 && stop === "length") return undefined;
   return missingAnswer(
-    content.some(p => p.type === "tool_use" || p.type === "server_tool_result" || (p.type === "text" && p.text.trim().length > 0)),
+    content.some(contentHasAnswer),
     content.some(p => p.type === "reasoning"), stop,
   );
 }
@@ -22,8 +29,9 @@ export async function* requireAnswer(events: AsyncGenerator<StreamEvent>): Async
   let hasAnswer = false;
   let hasThinking = false;
   for await (const ev of events) {
-    if (ev.type === "tool_start" || ev.type === "server_tool_start" || ev.type === "server_tool_result" || (ev.type === "text_delta" && ev.text.trim())) hasAnswer = true;
-    if (ev.type === "reasoning_start" || ev.type === "reasoning_delta" || ev.type === "reasoning_stop") hasThinking = true;
+    const part = ev.type === "content_part" || ev.type === "text_start" ? ev.part : undefined;
+    if (part && contentHasAnswer(part) || ev.type === "tool_start" || ev.type === "server_tool_start" || ev.type === "server_tool_result" || ev.type === "text_delta" && ev.text.trim()) hasAnswer = true;
+    if (part?.type === "reasoning" || ev.type === "reasoning_start" || ev.type === "reasoning_delta" || ev.type === "reasoning_stop") hasThinking = true;
     if (ev.type === "finish" && !ev.incomplete && !ev.error) {
       const error = missingAnswer(hasAnswer, hasThinking, ev.stopReason);
       yield error ? { ...ev, error } : ev;
