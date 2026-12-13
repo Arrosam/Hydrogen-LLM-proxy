@@ -5,7 +5,7 @@ import { Response, type RenderOptions } from "../ir/response";
 import {
   CarrierRuns,
   isRedactedReasoning,
-  isPendingBinding,
+  stampedBinding,
   normalizeMessages,
   stripStaleReasoning,
   textOf,
@@ -855,7 +855,7 @@ function sealedOutput(content: ContentPart[], sealer: ClientReplaySealer): Json[
     output.push(...companions.splice(0).map(companionItem));
   };
   for (const p of content) {
-    const binding = "binding" in p && p.binding && !isPendingBinding(p.binding) ? p.binding : undefined;
+    const binding = stampedBinding(p);
     const values = binding ? sealer.closeBlock(p, binding) : [];
     if (binding) retained.push(binding.ordinal);
     if (p.type === "text") { text = (text ?? "") + p.text; companions.push(...values); continue; }

@@ -5,7 +5,7 @@ import { isEnvelopeValue } from "../envelope/recognize";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   CarrierRuns,
-  isPendingBinding,
+  stampedBinding,
   normalizeMessages,
   replayBinding,
   withoutBinding,
@@ -744,9 +744,8 @@ function sealedContent(parts: readonly ContentPart[], sealer: ClientReplaySealer
   const retained: number[] = [];
   const content = parts.flatMap(p => {
     const shown = publicPart(p);
-    const binding = (p as BoundPart).binding;
-    // Only a stamped generation has a producer to seal; a pending binding does not.
-    if (!binding || isPendingBinding(binding)) return sealedBlocks(shown, []);
+    const binding = stampedBinding(p);
+    if (!binding) return sealedBlocks(shown, []);
     retained.push(binding.ordinal);
     return sealedBlocks(shown, sealer.closeBlock(shown, binding));
   });

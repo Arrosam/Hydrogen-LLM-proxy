@@ -1,6 +1,5 @@
 import { chatReasoningDetails, parseChatReasoningDetails } from "./reasoningBridge";
 import type { ReasoningPart } from "../ir/content";
-import type { BlockBinding } from "../ir/producer";
 import { CHAT_REASONING_FIELDS, type ChatReasoningField } from "../context/policy";
 import { ENVELOPE_MARKERS } from "../envelope/markers";
 import { isEnvelopeValue } from "../envelope/recognize";
@@ -13,6 +12,7 @@ import {
   CarrierRuns,
   isRedactedReasoning,
   normalizeMessages,
+  stampedBinding,
   textOf,
   toolArgumentsText,
   type ContentPart,
@@ -174,7 +174,10 @@ function carrierDetail(value: string, index: number): Detail {
  * content order, then the end record over their ordinals. Unbound content (or
  * none at all) yields nothing: an empty response needs no carrier. */
 function sealContent(content: ContentPart[], sealer: ClientReplaySealer): string[] {
-  const bound = content.flatMap(part => "binding" in part && part.binding ? [{ part, binding: part.binding as BlockBinding }] : []);
+  const bound = content.flatMap(part => {
+    const binding = stampedBinding(part);
+    return binding ? [{ part, binding }] : [];
+  });
   if (!bound.length) return [];
   return [
     ...bound.flatMap(({ part, binding }) => sealer.closeBlock(part, binding)),

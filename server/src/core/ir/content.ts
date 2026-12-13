@@ -424,6 +424,13 @@ export function isPendingBinding(binding: BlockBinding): boolean {
   return binding.turn === PENDING_BINDING.turn;
 }
 
+/** The part's binding once execution stamped it, else undefined: only a stamped
+ * generation has a producer to seal; a pending or absent binding does not. */
+export function stampedBinding(part: ContentPart): BlockBinding | undefined {
+  const binding = (part as BoundPart).binding;
+  return binding && !isPendingBinding(binding) ? binding : undefined;
+}
+
 /**
  * Combine one replay fragment with what a block already holds (ARCH §2.5):
  * fields of the same kind combine, the last defined update of a field wins

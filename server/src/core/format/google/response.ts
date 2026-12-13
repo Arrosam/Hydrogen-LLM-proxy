@@ -2,7 +2,7 @@
 // loop's chunk -> event rules, via ./stream) and dist/api/google-shared.js (mapStopReason)
 // (MIT, Copyright (c) 2025 Mario Zechner; Copyright (c) 2026 Earendil Inc.). Modified for Hydrogen.
 // See THIRD_PARTY_NOTICES.md.
-import { isPendingBinding, type BoundPart, type ContentPart } from "../../ir/content";
+import { stampedBinding, type ContentPart } from "../../ir/content";
 import { Response, type RenderOptions } from "../../ir/response";
 import { collectEvents, type StreamEvent } from "../../ir/stream";
 import type { ClientReplaySealer } from "../../envelope/types";
@@ -29,9 +29,8 @@ export interface GoogleRenderOptions extends RenderOptions {
 function sealedContent(content: readonly ContentPart[], sealer: ClientReplaySealer, show: boolean): GooglePart[] {
   const retained: number[] = [];
   const parts = content.flatMap(part => {
-    const binding = (part as BoundPart).binding;
-    // Only a stamped generation has a producer to seal; a pending binding does not.
-    const values = binding && !isPendingBinding(binding) ? sealer.closeBlock(part, binding) : [];
+    const binding = stampedBinding(part);
+    const values = binding ? sealer.closeBlock(part, binding) : [];
     if (values.length) retained.push(binding!.ordinal);
     return sealedParts(modelPart(part, show), values);
   });
