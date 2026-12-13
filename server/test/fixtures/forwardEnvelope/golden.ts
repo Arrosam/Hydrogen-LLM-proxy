@@ -4,8 +4,12 @@ import type { Harness } from "./harness";
 /**
  * T0-1 golden capture: every old-style (envelope-free) client body, for every
  * ingress x egress pair, buffered and streamed. `golden-main.json` was written
- * by running this exact function against `main` (cc12834) before C0; the T0
- * suite re-runs it on the C0 build and requires byte-identical upstream bodies.
+ * by running this exact function against `main` (cc12834) before C0; it is
+ * the 2.3.2 contract. `golden-rewrite.json` was captured on
+ * `test/rewrite-tests` (from 5ad5065) and reviewed entry by entry against
+ * ARCH revision 3 (TEST-CHANGES.md, unit T0): the rewrite intentionally changes
+ * old-style bodies (raw values ignored, one Chat field, id-less carried
+ * reasoning, thinking never as text, Responses include).
  *
  * Regenerate (on a main checkout, with these fixture files copied in):
  *   T0_GOLDEN_OUT=<file> npx vitest run test/forwardEnvelopeGolden.gen.test.ts

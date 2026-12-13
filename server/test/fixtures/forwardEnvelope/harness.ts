@@ -20,6 +20,9 @@ export const HARNESS = Object.freeze({
   ROUTE: Object.freeze({ anthropic: "/v1/messages", openai_completion: "/v1/chat/completions", openai_responses: "/v1/responses" } as Record<Family, string>),
   PREFIX: Object.freeze({ anthropic: "anthropic", openai_completion: "chat", openai_responses: "responses" } as Record<Family, string>),
   SERVICE: Object.freeze({ anthropic: "to-anthropic", openai_completion: "to-chat", openai_responses: "to-responses" } as Record<Family, string>),
+  /** An Anthropic provider whose replay policy drops foreign thinking, as the
+   * D1 preset does for api.anthropic.com (ARCH 4.3, 4.4). Same mock provider. */
+  DROP: Object.freeze({ SERVICE: "to-anthropic-drop", PROVIDER: "p-anthropic-drop", FAMILY: "anthropic" as Family, POLICY: Object.freeze({ foreignThinking: "drop" }) }),
   ENV: Object.freeze({ NODE_ENV: "test", ALLOW_PRIVATE_UPSTREAMS: "1", LOG_PAYLOAD_MAX_CHARS: "0", ADMIN_PASSWORD: "t0-admin-password", SESSION_SECRET: "t0-session-secret-synthetic" }),
 });
 
@@ -85,6 +88,8 @@ export interface Harness {
   all: Captured[];
   inject: (method: "POST" | "GET", url: string, payload?: unknown, authorized?: boolean) => Promise<Sent>;
   send: (ingress: Family, egress: Family, body: Record<string, unknown>, opts?: { stream?: boolean; authorized?: boolean }) => Promise<Sent>;
+  /** Like send, addressed to a named service (e.g. HARNESS.DROP.SERVICE). */
+  sendTo: (ingress: Family, service: string, body: Record<string, unknown>) => Promise<Sent>;
   close: () => Promise<void>;
 }
 
@@ -103,6 +108,10 @@ export async function startHarness(families: readonly Family[]): Promise<Harness
     c.mappings.create({ modelId: model.id, providerId: p.id, upstreamModel: HARNESS.UPSTREAM_MODEL });
     c.services.create({ name: HARNESS.SERVICE[f], definition: { timeoutMs: HARNESS.TIMEOUT_MS, steps: [{ model: HARNESS.MODEL, provider: `p-${f}` }] } });
   }
+  const drop = HARNESS.DROP;
+  const dropProvider = c.providers.create({ name: drop.PROVIDER, type: drop.FAMILY, baseUrl: `http://127.0.0.1:${provider.port}/${HARNESS.PREFIX[drop.FAMILY]}/v1`, apiKey: "synthetic-upstream-key", replayPolicy: drop.POLICY });
+  c.mappings.create({ modelId: model.id, providerId: dropProvider.id, upstreamModel: HARNESS.UPSTREAM_MODEL });
+  c.services.create({ name: drop.SERVICE, definition: { timeoutMs: HARNESS.TIMEOUT_MS, steps: [{ model: HARNESS.MODEL, provider: drop.PROVIDER }] } });
   const secret: string = c.tokens.create({ name: "t0" }).secret;
   const app: FastifyInstance = await buildApp(c);
   const inject: Harness["inject"] = async (method, url, payload, authorized = true) => {
@@ -113,6 +122,7 @@ export async function startHarness(families: readonly Family[]): Promise<Harness
   return {
     app, all, inject,
     send: (ingress, egress, body, opts = {}) => inject("POST", HARNESS.ROUTE[ingress], { ...body, model: HARNESS.SERVICE[egress], stream: opts.stream ?? false }, opts.authorized ?? true),
+    sendTo: (ingress, service, body) => inject("POST", HARNESS.ROUTE[ingress], { ...body, model: service, stream: false }),
     close: async () => { await app.close(); await provider.close(); c.sqlite.close(); fs.rmSync(dataDir, { recursive: true, force: true }); },
   };
 }

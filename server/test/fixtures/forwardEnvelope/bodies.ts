@@ -14,6 +14,12 @@ import { expectedReplacementId } from "./frames";
  *    block or reasoning item whose signature/encrypted_content is an envelope
  *    is removed whole, readable text included (unsigned thinking is invalid on
  *    first-party Anthropic).
+ *  - degraded(): what the REWRITE must make of echo(e) when e does not verify
+ *    (ARCH revision 3, 6.4 step 1-2, 9.3, O4): carrier syntax, reserved ids and
+ *    private values are removed, but readable reasoning is not: it stays as
+ *    plain, unsigned reasoning and then follows the target's D1 policy like any
+ *    foreign thinking. It equals stripped() plus the readable reasoning blocks
+ *    without their signature / encrypted_content / item id.
  */
 export type Family = "anthropic" | "openai_completion" | "openai_responses";
 export const FAMILIES: readonly Family[] = Object.freeze(["anthropic", "openai_completion", "openai_responses"]);
@@ -56,7 +62,7 @@ export const IDS = Object.freeze({
 const ARGS_1 = { city: "Paris" };
 const ARGS_2 = { city: "Lyon" };
 type Body = Record<string, unknown>;
-type Variant = { kind: "raw" } | { kind: "echo"; e: string } | { kind: "stripped" };
+type Variant = { kind: "raw" } | { kind: "echo"; e: string } | { kind: "stripped" } | { kind: "degraded" };
 const isEcho = (v: Variant): v is { kind: "echo"; e: string } => v.kind === "echo";
 /** `item` except in the stripped variant (an envelope-signed block the strip removes whole). */
 const signed = <T>(v: Variant, item: T): T[] => (v.kind === "stripped" ? [] : [item]);
@@ -71,13 +77,14 @@ function anthropic(v: Variant): Body {
   const [id1, id2] = toolIds(v, [IDS.RAW_ANTHROPIC_1, IDS.RAW_ANTHROPIC_2]);
   const signature = v.kind === "raw" ? TEXT.RAW_SIGNATURE : isEcho(v) ? v.e : "";
   const companion = carrier(v, (e) => ({ type: "thinking", thinking: "", signature: e }));
+  const thinking = v.kind === "degraded" ? { type: "thinking", thinking: TEXT.THOUGHT } : { type: "thinking", thinking: TEXT.THOUGHT, signature };
   return {
     max_tokens: TEXT.MAX_TOKENS,
     thinking: { type: "enabled", budget_tokens: TEXT.THINKING_BUDGET },
     messages: [
       { role: "user", content: TEXT.QUESTION },
       { role: "assistant", content: [
-        ...signed(v, { type: "thinking", thinking: TEXT.THOUGHT, signature }),
+        ...signed(v, thinking),
         ...(v.kind === "raw" ? [{ type: "redacted_thinking", data: TEXT.RAW_REDACTED }] : carrier(v, (e) => ({ type: "redacted_thinking", data: e }))),
         { type: "text", text: TEXT.ANSWER },
         ...companion,
@@ -126,7 +133,7 @@ function chat(v: Variant): Body {
 function responses(v: Variant): Body {
   const reasoning = (id: string, readable: boolean, inContent = false) => {
     const text = readable ? [{ [inContent ? "content" : "summary"]: [{ type: inContent ? "reasoning_text" : "summary_text", text: TEXT.THOUGHT }] }] : [];
-    return { type: "reasoning", id, summary: [], ...Object.assign({}, ...text), ...(v.kind === "raw" ? { encrypted_content: TEXT.RAW_ENCRYPTED } : isEcho(v) ? { encrypted_content: v.e } : {}) };
+    return { type: "reasoning", ...(v.kind === "degraded" ? {} : { id }), summary: [], ...Object.assign({}, ...text), ...(v.kind === "raw" ? { encrypted_content: TEXT.RAW_ENCRYPTED } : isEcho(v) ? { encrypted_content: v.e } : {}) };
   };
   const companion = (id: string) => (isEcho(v) ? [reasoning(id, false)] : []);
   const id = (raw: string, reserved: string) => (v.kind === "raw" ? { id: raw } : isEcho(v) ? { id: reserved } : {});
@@ -153,4 +160,5 @@ const BUILDERS: Readonly<Record<Family, (v: Variant) => Body>> = Object.freeze({
 export const raw = (f: Family): Body => BUILDERS[f]({ kind: "raw" });
 export const echo = (f: Family, e: string): Body => BUILDERS[f]({ kind: "echo", e });
 export const stripped = (f: Family): Body => BUILDERS[f]({ kind: "stripped" });
+export const degraded = (f: Family): Body => BUILDERS[f]({ kind: "degraded" });
 export { ARGS_1, ARGS_2 };
