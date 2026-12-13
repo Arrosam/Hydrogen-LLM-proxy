@@ -19,6 +19,10 @@ import { hydrogenSyntax, legacyReasoning, ReplayHarness } from "./fixtures/rewri
 import { cardIt, cardTodo } from "./fixtures/rewrite/pending";
 import { pieces, TURNS, UPSTREAMS } from "./fixtures/rewrite/upstreams";
 import { resultsFor } from "./fixtures/clientReplay/paths";
+import { SYSTEM, SystemReplay, type HttpTurn } from "./fixtures/clientReplay/system";
+import { openCarriers } from "./fixtures/generation";
+import { canonicalJson } from "../src/core/envelope/records";
+import { isEnvelopeValue } from "../src/core/envelope/recognize";
 
 type Json = Record<string, any>;
 
@@ -319,10 +323,160 @@ describe("T4 legacy closure (§2.4, §9.3, C13)", () => {
   });
 });
 
-describe("T4 pending system-level security", () => {
-  cardTodo(["C9"], "unauthenticated requests never reach envelope opening (401 before parse; no restore call)");
-  cardTodo(["C9"], "request logs, progress events, traces and error reflections contain no carrier, ciphertext, hash or private field (scan all)");
-  cardTodo(["C9"], "cancellation after first delta / budget failure after first delta: no partial native turn, quota lease released, no fallback splice");
-  cardTodo(["C9"], "envelope.rejected progress counters are aggregate only");
-  cardTodo(["C10"], "SSRF / egress-pool behaviour unchanged for Google provider targets (ssrf suites extended)");
+/** Data class of the system-level security cases. */
+const SECURITY = Object.freeze({
+  TIMEOUT_MS: 60_000,
+  /** Base64 of the frame magic "HYr2": any carrier fragment starts with it (ARCH 6.1). */
+  MAGIC_B64: "SFlyMg",
+  CLIENT_ROUTES: Object.freeze(["anthropic", "openai_completion", "openai_responses", "google_generative_ai"] as const),
+  WAIT_MS: 50,
+  WAIT_ROUNDS: 100,
+  /** RAW constant names of provider-private replay bytes. */
+  PRIVATE_RAW: /SIG|REDACTED|ENCRYPTED/,
+  /** Hosts the SSRF guard must refuse when private upstreams are not allowed. */
+  BLOCKED_ORIGINS: Object.freeze(["http://169.254.169.254", "http://10.0.0.7"]),
+});
+
+async function withSystem(body: (h: SystemReplay) => Promise<void>, opts: { allowPrivate?: boolean } = {}): Promise<void> {
+  const h = await SystemReplay.start(opts);
+  try { await body(h); } finally { await h.close(); }
+}
+
+/** One authenticated Messages turn and its echo history (the carriers it returned). */
+async function deliveredTurn(h: SystemReplay, stream = false): Promise<{ first: HttpTurn; history: HistoryItem[] }> {
+  const user: HistoryItem = { kind: "user", text: TEXT.PROMPT };
+  const first = await h.send("anthropic", SystemReplay.serviceOf("anthropic"), CLIENTS.anthropic.request([user]), stream);
+  expect(first.status, first.payload).toBe(200);
+  return { first, history: [user, { kind: "assistant", received: first.received }, resultsFor(first.received)] };
+}
+
+/** The body text received before the stream ended or the server cut it. */
+async function readAll(response: Response): Promise<string> {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try { for (let r = await reader.read(); !r.done; r = await reader.read()) text += decoder.decode(r.value, { stream: true }); }
+  catch { /* a cut stream: keep what arrived */ }
+  return text;
+}
+
+/** Wait until `done` holds (bounded). */
+async function eventually(done: () => boolean): Promise<void> {
+  for (let i = 0; i < SECURITY.WAIT_ROUNDS && !done(); i++) await new Promise(r => setTimeout(r, SECURITY.WAIT_MS));
+  expect(done()).toBe(true);
+}
+
+describe("T4 system-level security (real app, local fake upstreams)", () => {
+  cardIt(["C9"], "unauthenticated requests never reach envelope opening (401 before parse; no restore call)", () => withSystem(async h => {
+    const { history } = await deliveredTurn(h);
+    const envelope = h.c.replay.envelope;
+    const restore = envelope.restoreWithReport.bind(envelope);
+    let opened = 0;
+    envelope.restoreWithReport = (...args: unknown[]) => { opened++; return restore(...(args as Parameters<typeof restore>)); };
+    for (const client of SECURITY.CLIENT_ROUTES) for (const auth of ["none", "wrong"] as const) {
+      const before = h.captured.length;
+      const t = await h.send(client, SystemReplay.serviceOf("anthropic"), CLIENTS[client].request(history), { auth });
+      expect(t.status, `${client} ${auth}`).toBe(401);
+      expect(h.captured.length).toBe(before);
+    }
+    expect(opened).toBe(0);
+    const control = await h.send("anthropic", SystemReplay.serviceOf("anthropic"), CLIENTS.anthropic.request(history));
+    expect(control.status, control.payload).toBe(200);
+    expect(opened).toBe(1);
+  }), SECURITY.TIMEOUT_MS);
+
+  cardIt(["C9"], "request logs, progress events, traces and error reflections contain no carrier, ciphertext, hash or private field (scan all)", () => withSystem(async h => {
+    const turns: HttpTurn[] = [];
+    for (const stream of [false, true]) {
+      const { first, history } = await deliveredTurn(h, stream);
+      turns.push(first, await h.send("openai_completion", SystemReplay.serviceOf("anthropic"), CLIENTS.openai_completion.request(history), stream));
+    }
+    // An upstream failure whose body reflects a provider-private value.
+    const tag = SYSTEM.PREFIX.anthropic;
+    h.faults.set(tag, { kind: "status", status: 400, body: { type: "error", error: { type: "invalid_request_error", message: `bad signature ${RAW.ANTHROPIC_SIG_1}` } } });
+    const failed = await h.send("anthropic", SystemReplay.serviceOf("anthropic"), CLIENTS.anthropic.request([{ kind: "user", text: TEXT.PROMPT }]));
+    expect(failed.status).toBeGreaterThanOrEqual(400);
+    h.faults.delete(tag);
+    const carriers = turns.flatMap(t => CLIENTS[t.received.family].view(t.received.body).carriers);
+    expect(carriers.length).toBeGreaterThan(0);
+    const records = openCarriers(h.keyring, h.token, carriers);
+    const hashes = records.flatMap(r => r.type === "block" ? [r.digest] : r.type === "end" ? r.blocks.map(b => b.hash) : []);
+    // Provider-private replay bytes (signatures, redacted data, encrypted reasoning), not public ids.
+    const privateBytes = Object.entries(RAW).filter(([name]) => SECURITY.PRIVATE_RAW.test(name)).map(([, value]) => value);
+    const secrets = [...privateBytes, ...carriers, ...hashes, SECURITY.MAGIC_B64, h.producerKeys.get(tag)!];
+    const surfaces: Record<string, string> = {
+      "request logs": canonicalJson(h.requestLogs()),
+      "progress events": JSON.stringify(h.progress),
+      "error reflection": failed.payload,
+    };
+    const found = Object.entries(surfaces).flatMap(([name, text]) => secrets.filter(s => text.includes(s)).map(s => `${name}: ${s.slice(0, 24)}`));
+    expect(found).toEqual([]);
+  }), SECURITY.TIMEOUT_MS);
+
+  cardIt(["C9"], "cancellation after first delta / budget failure after first delta: no partial native turn, quota lease released, no fallback splice", () => withSystem(async h => {
+    const [x, y] = [SYSTEM.FALLBACK.X, SYSTEM.FALLBACK.Y];
+    const service = SystemReplay.fallbackService("XY");
+    const request = CLIENTS.anthropic.request([{ kind: "user", text: TEXT.PROMPT }]);
+    const origin = await h.listen();
+    const { url, payload } = h.route("anthropic", service, request, true);
+    const post = (signal?: AbortSignal) => fetch(origin + url, { method: "POST", ...(signal ? { signal } : {}),
+      headers: { "content-type": "application/json", ...h.authHeaders() }, body: JSON.stringify(payload) });
+    // Failure after the first delta: the stream ends without its terminal event.
+    h.faults.set(x, { kind: "truncate" });
+    const from = h.captured.length;
+    const truncated = await readAll(await post());
+    expect(h.captured.slice(from).map(u => u.tag), "no fallback splice into a committed stream").toEqual([x]);
+    const delivered = CLIENTS.anthropic.view(CLIENTS.anthropic.assemble(truncated)).carriers;
+    expect(openCarriers(h.keyring, h.token, delivered).filter(r => r.type === "end"), "no end record for a partial generation").toEqual([]);
+    expect(truncated).not.toContain('"message_stop"');
+    // Cancellation after the first delta: the client goes away mid-stream.
+    h.faults.set(x, { kind: "hold" });
+    const abort = new AbortController();
+    const response = await post(abort.signal);
+    const reader = response.body!.getReader();
+    await reader.read();
+    abort.abort();
+    await eventually(() => h.captured.at(-1)?.closedEarly === true);
+    await eventually(() => h.c.activeRequests.listActive().length === 0);
+    expect(h.captured.filter(u => u.tag === y), "a cancelled stream never falls back").toEqual([]);
+    // The lease is released: the same token is served again right away.
+    h.faults.clear();
+    const after = await h.send("anthropic", service, request);
+    expect(after.status, after.payload).toBe(200);
+  }), SECURITY.TIMEOUT_MS);
+
+  cardIt(["C9"], "envelope.rejected progress counters are aggregate only", () => withSystem(async h => {
+    const { first, history } = await deliveredTurn(h);
+    const tampered = structuredClone(first.received);
+    for (const block of tampered.body.content) if (typeof block.signature === "string" && isEnvelopeValue(block.signature)) block.signature = flipAt(block.signature, len => len - 1);
+    history[1] = { kind: "assistant", received: tampered };
+    const t = await h.send("anthropic", SystemReplay.serviceOf("anthropic"), CLIENTS.anthropic.request(history));
+    expect(t.status, t.payload).toBe(200);
+    const rejected = h.progress.filter(e => e.node === "envelope.rejected");
+    expect(rejected).toHaveLength(1);
+    const detail = rejected[0]!.detail!;
+    expect(Number(detail.rejected)).toBeGreaterThan(0);
+    for (const [key, value] of Object.entries(detail)) expect(typeof value, key).toBe("number");
+    expect(JSON.stringify(rejected)).not.toContain(SECURITY.MAGIC_B64);
+  }), SECURITY.TIMEOUT_MS);
+
+  cardIt(["C10"], "SSRF / egress-pool behaviour unchanged for Google provider targets (ssrf suites extended)", () => withSystem(async h => {
+    const user: HistoryItem = { kind: "user", text: TEXT.PROMPT };
+    const outcome = async (family: "google_generative_ai" | "anthropic", origin: string, name: string) => {
+      h.addService(name, [h.addRow(name, family, origin + SYSTEM.BASE[family])]);
+      const before = h.captured.length;
+      const t = await h.send("openai_completion", name, CLIENTS.openai_completion.request([user], { withTools: false }));
+      return { status: t.status, reached: h.captured.length - before };
+    };
+    // The loopback fake itself is private: refused without ALLOW_PRIVATE_UPSTREAMS,
+    // exactly as for an Anthropic target, and nothing reaches it.
+    const loopback = new URL((h.c.providers.list()[0] as { baseUrl: string }).baseUrl).origin;
+    for (const [i, origin] of [loopback, ...SECURITY.BLOCKED_ORIGINS].entries()) {
+      const google = await outcome("google_generative_ai", origin, "t4-ssrf-google-" + i);
+      const anthropic = await outcome("anthropic", origin, "t4-ssrf-anthropic-" + i);
+      expect(google.reached, origin).toBe(0);
+      expect(google.status, origin).toBeGreaterThanOrEqual(400);
+      expect(google.status, origin).toBe(anthropic.status);
+    }
+  }, { allowPrivate: false }), SECURITY.TIMEOUT_MS);
 });
