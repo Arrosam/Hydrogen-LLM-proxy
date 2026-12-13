@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import type { Family } from "../ir/params";
 import { ENVELOPE_MARKERS as M } from "../envelope/markers";
 import { isEnvelopeValue, isReservedId } from "../envelope/recognize";
+import { replacementToolId } from "./registry";
 
 /**
  * Forward compatibility (2.3.2, ARCH §11.4): remove the protocol-mode rewrite's
@@ -29,18 +29,10 @@ const WIRE = {
     encrypted: "encrypted_content", id: "id" },
 } as const;
 
-const HASH = { algorithm: "sha256", encoding: "hex" } as const;
-
-/** The recognizer lives in core/envelope (one implementation); re-exported for
- * existing importers of this module. */
-export { isEnvelopeValue, isReservedId };
-
-/** Deterministic short tool id for a reserved one; the same input always maps to
- * the same output, so a call and every result referencing it stay paired. */
-export function replacementToolId(id: string): string {
-  const digest = createHash(HASH.algorithm).update(id, "utf8").digest(HASH.encoding);
-  return M.REPLACEMENT_TOOL_ID_PREFIX + digest.slice(0, M.REPLACEMENT_TOOL_ID_HASH_CHARS);
-}
+/** The recognizer lives in core/envelope and the reserved-id replacement in the
+ * format registry (one implementation each); re-exported for existing importers
+ * of this module. */
+export { isEnvelopeValue, isReservedId, replacementToolId };
 
 function isObject(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);

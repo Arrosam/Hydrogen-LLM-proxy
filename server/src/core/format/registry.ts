@@ -8,7 +8,8 @@ import { isPendingBinding, type ContentPart, type Message } from "../ir/content"
 import type { CarrierRef, EnvelopeBinding } from "../envelope/types";
 import type { ReplayEnvelope, RestoreReport } from "../envelope/restore";
 import { guardToolArguments } from "../ir/toolArguments";
-import { isReservedId, replacementToolId } from "./forwardEnvelope";
+import { ENVELOPE_MARKERS } from "../envelope/markers";
+import { isReservedId } from "../envelope/recognize";
 
 /**
  * Runtime registry of the format subclasses. The base Request/Response classes
@@ -98,6 +99,13 @@ export function parseClientRequest(family: Family, body: Record<string, unknown>
   return { request: buildRequest(family, { ...request.data(), messages }), restore: report };
 }
 
+/** Deterministic short tool id for a reserved `hy2_` one (ARCH §0.2, §11.4):
+ * the same input always maps to the same output, so a call and every result
+ * referencing it stay paired. */
+export function replacementToolId(id: string): string {
+  return digestId(ENVELOPE_MARKERS.REPLACEMENT_TOOL_ID_PREFIX, id, ENVELOPE_MARKERS.REPLACEMENT_TOOL_ID_HASH_CHARS);
+}
+
 /** A reserved `hy2_` call id is never issued and never forwarded (ARCH §11.4):
  * the call and every result referencing it get the same deterministic short id. */
 function withoutReservedIds(messages: Message[]): Message[] {
@@ -134,13 +142,18 @@ export const PUBLIC_CALL_ID = Object.freeze({
   ENCODING: "hex",
 });
 
+/** `prefix` plus the leading `hashChars` hex characters of the SHA-256 of
+ * `value`: the one short-id form shared by public call handles and reserved-id
+ * replacements (each keeps its own prefix and length). */
+function digestId(prefix: string, value: string, hashChars: number): string {
+  return prefix + createHash(PUBLIC_CALL_ID.HASH).update(value).digest(PUBLIC_CALL_ID.ENCODING).slice(0, hashChars);
+}
+
 const PUBLIC_CALL_ID_FORM = new RegExp(`^${PUBLIC_CALL_ID.PREFIX}[0-9a-f]{${PUBLIC_CALL_ID.HASH_CHARS}}$`);
 
 /** The short public handle of a producer's call id; a handle maps to itself. */
 export function publicCallId(id: string): string {
-  if (PUBLIC_CALL_ID_FORM.test(id)) return id;
-  const digest = createHash(PUBLIC_CALL_ID.HASH).update(id).digest(PUBLIC_CALL_ID.ENCODING);
-  return PUBLIC_CALL_ID.PREFIX + digest.slice(0, PUBLIC_CALL_ID.HASH_CHARS);
+  return PUBLIC_CALL_ID_FORM.test(id) ? id : digestId(PUBLIC_CALL_ID.PREFIX, id, PUBLIC_CALL_ID.HASH_CHARS);
 }
 
 /** A client call of a generation: produced upstream, neither provider- nor Hydrogen-executed. */
