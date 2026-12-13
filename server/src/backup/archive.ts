@@ -6,6 +6,9 @@ import { STATS_CACHE_SETTINGS_KEY } from "../persistence/statsCache";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { decryptProviderKey, encryptProviderKey } from "../security/providerKeys";
 import { openWithPassphrase, sealWithPassphrase, type SealedPayload } from "../security/passphrase";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { applyReplayPresets } from "../persistence/migrations/replayPresets";
+import { consoleMigrationLog, rewriteReplayHistory, type MigrationLog } from "../persistence/migrations/replayV2";
 
 /**
  * Full-instance backup: export every row to one portable package, restore it to
@@ -27,8 +30,14 @@ import { openWithPassphrase, sealWithPassphrase, type SealedPayload } from "../s
  *    stored. Raw values move across untouched.
  */
 
-/** Bumped only for a change that makes older packages unreadable. */
-export const BACKUP_VERSION = 2;
+/** Version written on export. Bumped for a change that makes older packages
+ * unreadable, or (3) for data an older Hydrogen would silently drop or misread:
+ * replay bindings in private history and `providers.replay_policy` (ARCH §9.2).
+ * An older Hydrogen reads exactly its own version and so refuses this one. */
+export const BACKUP_VERSION = 3;
+/** Versions this server restores. Version 2 lacks the replay data; restoring
+ * it re-runs the replay migrations (ARCH §9.1, §9.2). */
+export const READABLE_BACKUP_VERSIONS: readonly number[] = Object.freeze([2, BACKUP_VERSION]);
 /** A bounded export always fits the 512 MiB restore envelope, including escaping. */
 export const MAX_BACKUP_BYTES = 128 * 1024 * 1024;
 export const BACKUP_FORMAT = "hydrogen-backup";
@@ -383,8 +392,8 @@ function validate(pkg: unknown): asserts pkg is BackupPackage {
   if (!pkg || typeof pkg !== "object") throw new BackupError("not a backup file");
   const p = pkg as Partial<BackupPackage>;
   if (p.format !== BACKUP_FORMAT) throw new BackupError("not a Hydrogen backup file");
-  if (p.version !== BACKUP_VERSION) {
-    throw new BackupError(`unsupported backup version ${String(p.version)} (this server reads version ${BACKUP_VERSION})`);
+  if (typeof p.version !== "number" || !READABLE_BACKUP_VERSIONS.includes(p.version)) {
+    throw new BackupError(`unsupported backup version ${String(p.version)} (this server reads versions ${READABLE_BACKUP_VERSIONS.join(", ")})`);
   }
   if (!p.secrets || typeof p.secrets !== "object") throw new BackupError("malformed backup: missing sealed secrets");
   if (!p.tables || typeof p.tables !== "object") throw new BackupError("malformed backup: missing table data");
@@ -414,13 +423,16 @@ export interface RestoreReport {
 /**
  * Replace the entire database with `pkg`. All-or-nothing: one transaction, so a
  * package that fails halfway leaves the instance exactly as it was rather than
- * half-overwritten.
+ * half-overwritten. The replay data migrations run inside it (ARCH §9.1, §9.2):
+ * an older package restores its settings without their markers, and history
+ * written by any version may still hold legacy replay fields.
  */
 export async function restoreBackup(
   sqlite: Database.Database,
   masterKey: Buffer,
   pkg: unknown,
   passphrase: string,
+  log: MigrationLog = consoleMigrationLog,
 ): Promise<RestoreReport> {
   validate(pkg);
 
@@ -530,6 +542,11 @@ export async function restoreBackup(
     // bookkeeping that can fail after replacing the accounts.
     sqlite.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .run("session_epoch", String(Date.now()));
+    // The legacy-field rewrite is idempotent (bound parts never change) and
+    // re-sets its marker; the presets keep their own run-once marker, so a
+    // restored manual policy is never overwritten.
+    rewriteReplayHistory(sqlite, log);
+    applyReplayPresets(drizzle(sqlite, { schema }), log);
   });
 
   run();
