@@ -41,6 +41,8 @@ RUN apt-get update \
 COPY --from=build /app/server/dist ./server/dist
 COPY --from=build /app/server/drizzle ./server/drizzle
 COPY --from=build /app/web/dist /app/web/dist
+# License and third-party notices ship with every image.
+COPY --from=build /app/LICENSE /app/THIRD_PARTY_NOTICES.md ./
 
 WORKDIR /app
 # Bake the commit into the image so /healthz can report which build is running.
