@@ -299,3 +299,25 @@ describe("M-7: the bench (no client token) renders public content only, never ra
     });
   }
 });
+describe("B-1: hosted tool trace events name the model's call by its public handle (ARCH 6.3, 6.6)", () => {
+  it("streamed hydrogen.tool.* events and the response's tool_calls traces never carry the native call id", async () => {
+    const { publicCallId } = await import("../src/core/format/registry");
+    const handle = publicCallId(V.NATIVE_HOSTED);
+    state.mode = "hosted";
+    const streamed = await call("POST", "/v1/responses", { model: "svc-hosted", stream: true, input: "weather?", tools: [{ type: "web_search" }] });
+    expect(streamed.status).toBe(200);
+    const events = streamed.text.split("\n").filter(line => line.startsWith("data:")).map(line => JSON.parse(line.slice(5)) as Json);
+    const toolEvents = events.filter(event => String(event.type).startsWith("hydrogen.tool."));
+    expect(toolEvents.length).toBeGreaterThan(0);
+    for (const event of toolEvents) {
+      expect(JSON.stringify(event)).not.toContain(V.NATIVE_HOSTED);
+      expect(event.model_call_id).toBe(handle);
+    }
+    const completed = events.find(event => event.type === "response.completed")!.response as Json;
+    expect(JSON.stringify((completed.hydrogen as Json).tool_calls)).not.toContain(V.NATIVE_HOSTED);
+    const buffered = await call("POST", "/v1/responses", { model: "svc-hosted", input: "weather?", tools: [{ type: "web_search" }] });
+    const traces = JSON.parse(buffered.text).hydrogen.tool_calls as Json[];
+    expect(traces.filter(t => String(t.type).startsWith("hydrogen.tool.")).map(t => t.model_call_id)).toEqual([handle, handle]);
+    expect(JSON.stringify(traces)).not.toContain(V.NATIVE_HOSTED);
+  });
+});

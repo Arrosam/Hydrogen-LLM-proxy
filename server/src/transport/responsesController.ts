@@ -15,7 +15,7 @@ import { thinkingReplayError } from "../core/ir/thinkingReplay";
 import { requireClientToken } from "../auth/tokenAuth";
 import { buildErrorBody } from "../core/proxy/errors";
 import { parseService, isChatPipeline, isAgent, serviceCategory, serviceThinkingFormat, stepOverrides } from "../execution/definition";
-import { runHostedTools, HostedRunError } from "../execution/hostedToolLoop";
+import { publicHostedEvent, runHostedTools, HostedRunError } from "../execution/hostedToolLoop";
 import { EXECUTION_REPLAY, generationOf, type Generation, type ModelService } from "../execution/modelService";
 import { countAttempts } from "../execution/serviceCall";
 import { collectServerToolCalls, serverToolDeclaration, serverToolParts, serverToolResponseContent, ServerToolPreflightError, validateServerToolInput } from "../execution/serverTools";
@@ -358,7 +358,7 @@ export class ResponsesController {
         this.repo.transition(id, token.id, "in_progress", { ...initial, status: "in_progress" });
         if (family === "openai_responses") await emit({ type: "response.in_progress", response: { ...initial, status: "in_progress" } });
         const run = await runHostedTools(relay ? reportingGenerations(executor, seen => { generation = seen; }) : executor, request, bound, this.deps.transport, { signal: abort.signal, sessionId, config: definition.hostedTools, serverToolNamePrefix,
-          progress, onStepProgress: toolPreflightPassed, emit: flags.stream && !lossyEphemeral ? emit : undefined, onModelEvent: relay, thinkingFormat: serviceThinkingFormat(definition), logMaxChars: this.deps.logMaxChars,
+          progress, onStepProgress: toolPreflightPassed, emit: flags.stream && !lossyEphemeral ? event => emit(publicHostedEvent(event)) : undefined, onModelEvent: relay, thinkingFormat: serviceThinkingFormat(definition), logMaxChars: this.deps.logMaxChars,
           replayKeys: replay?.keyring,
           onPendingToolExecution: async (call, result) => {
             // A newly marked raw wire call has no prior private saved instance
@@ -394,7 +394,7 @@ export class ResponsesController {
         if (replayError) throw new ResponseStateError(replayError, 400);
         const response = final.withThinkingFormat(serviceThinkingFormat(definition));
         const terminalStatus = ["length", "content_filter", "pause_turn"].includes(response.stopReason ?? "") ? "incomplete" : "completed";
-        const extra: WireItem = { ...initial, status: terminalStatus, hydrogen: { response_id: id, session_id: sessionId, tool_calls: run.traces } };
+        const extra: WireItem = { ...initial, status: terminalStatus, hydrogen: { response_id: id, session_id: sessionId, tool_calls: run.traces.map(publicHostedEvent) } };
         // Let the renderer supply output, usage and incomplete_details; the envelope supplies state fields.
         delete extra.output; delete extra.error; delete extra.incomplete_details;
         const streamed = await live?.close();
