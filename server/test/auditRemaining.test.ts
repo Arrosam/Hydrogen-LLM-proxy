@@ -321,3 +321,13 @@ describe("B-1: hosted tool trace events name the model's call by its public hand
     expect(JSON.stringify(traces)).not.toContain(V.NATIVE_HOSTED);
   });
 });
+describe("B-4: provider-invented error text is reflected with opaque-looking runs masked (ARCH 6.6, 7)", () => {
+  it("keeps the provider's words and masks a long letters-only value it invented", async () => {
+    state.mode = "error";
+    for (const stream of [false, true]) {
+      const res = await call("POST", "/v1/messages", { model: "svc-anth", stream, max_tokens: 64, messages: [{ role: "user", content: "x" }] });
+      expect(res.text).toContain(V.ERR_WORDS);
+      expect(res.text).not.toContain(V.ERR_PRIVATE);
+    }
+  });
+});
