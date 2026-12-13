@@ -20,7 +20,7 @@ import {
 import { asEffortLevel, type GenerationParams, type ThinkingLevel } from "../ir/params";
 import { parseAnthropicVersion, validateAnthropicBody, type AnthropicVersion } from "./anthropicVersion";
 import { ANTHROPIC_EFFORTS, ThinkingPolicy } from "../ir/thinking";
-import { frameData, parseSSE, type StreamContext, type StreamEvent } from "../ir/stream";
+import { frameData, parseSSE, pruneTruncatedToolCalls, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
@@ -38,7 +38,7 @@ import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
 import { ANTHROPIC_REPLAY, extractNativeFields, mergeNativeFields } from "../context/protocols/anthropic";
-import type { PartReplay } from "../ir/producer";
+import type { BlockBinding, PartReplay } from "../ir/producer";
 import type { ClientReplaySealer } from "../envelope/types";
 import { WireRequest } from "./base";
 
@@ -685,6 +685,30 @@ function clientBlocks(p: ContentPart): unknown[] {
   }
 }
 
+/** One citation without its allowlisted private fields. */
+function publicCitation(citation: unknown): unknown {
+  return (extractNativeFields({ type: ANTHROPIC_REPLAY.TEXT_BLOCK_TYPE, citations: [citation] }).value.citations as unknown[])[0];
+}
+
+// The shared block accumulator is C2's (manager ruling 3: `BlockAccumulator`
+// on `StreamContext.blocks`); these two shapes are what this serializer uses
+// of it until that type lands on the integration branch.
+interface BoundBlock { part: ContentPart; binding: BlockBinding }
+interface BlockSource { accept(ev: StreamEvent): BoundBlock | undefined }
+
+/** The generation's writer plus block source, or undefined: render unsealed. */
+function sealingOf(ctx: StreamContext): { sealer: ClientReplaySealer; blocks: BlockSource } | undefined {
+  const blocks = (ctx as StreamContext & { blocks?: BlockSource }).blocks;
+  return ctx.sealer && blocks ? { sealer: ctx.sealer, blocks } : undefined;
+}
+
+/** Ordinals the end record commits: a length stop retains no tool call (the
+ * same keep/drop rule as the collected response). */
+function retainedOrdinals(sealed: readonly BoundBlock[], stopReason: StopReason): number[] {
+  const kept = new Set(pruneTruncatedToolCalls(sealed.map(block => block.part), stopReason));
+  return sealed.filter(block => kept.has(block.part)).map(block => block.binding.ordinal);
+}
+
 /** A carrier-only thinking block (ARCH §6.2 Messages companion). */
 function companionBlock(value: string): Record<string, unknown> {
   return { type: "thinking", thinking: "", signature: value };
@@ -1019,7 +1043,13 @@ export class AnthropicResponse extends Response {
     const usedIndexes = new Set<number>();
     const textIndexes = new Map<number, number>();
     let implicitText: number | undefined;
-    type ReasoningState = { index: number; text: string; signature?: string; id?: string; origin?: "anthropic" | "openai_responses" | "openai_completion"; redacted?: boolean };
+    type ReasoningState = { index: number; text: string; signature?: string; id?: string; origin?: "anthropic" | "openai_responses" | "openai_completion"; redacted?: boolean;
+      /** Sealed redacted block: its start waits for the sealed value at close. */
+      held?: boolean };
+    // Sealing needs both the generation's writer and the shared block
+    // accumulator; without them this wire renders exactly as before.
+    const seal = sealingOf(ctx);
+    const sealed: BoundBlock[] = [];
     const reasoning = new Map<number, ReasoningState>();
     let implicitReasoning: ReasoningState | undefined;
     const toolMap = new Map<number, number>();
@@ -1044,7 +1074,35 @@ export class AnthropicResponse extends Response {
         yield* closeReasoning(implicitReasoning); implicitReasoning = undefined;
       }
     }
+    /** A carrier-only thinking block per value, each at a fresh index. */
+    function* companions(values: readonly string[]): Generator<string> {
+      for (const value of values) {
+        const index = allocate();
+        yield frame("content_block_start", { index, content_block: { type: "thinking", thinking: "" } });
+        yield frame("content_block_delta", { index, delta: { type: "signature_delta", signature: value } });
+        yield frame("content_block_stop", { index });
+      }
+    }
+    /** Seal one closed block; its values in transport order (none without sealing). */
+    const sealBlock = (bound: BoundBlock | undefined): readonly string[] => {
+      if (!seal || !bound) return [];
+      sealed.push(bound);
+      return seal.sealer.closeBlock(publicPart(bound.part), bound.binding);
+    };
+    function* closeSealedReasoning(state: ReasoningState, values: readonly string[]): Generator<string> {
+      const [first, ...rest] = values;
+      if (state.held) {
+        if (first === undefined) return;
+        yield frame("content_block_start", { index: state.index, content_block: { type: "redacted_thinking", data: first } });
+      } else if (first !== undefined) {
+        yield frame("content_block_delta", { index: state.index, delta: { type: "signature_delta", signature: first } });
+      }
+      yield frame("content_block_stop", { index: state.index });
+      yield* companions(rest);
+    }
     function* closeReasoning(state: ReasoningState): Generator<string> {
+      // An unsealed close under sealing never publishes a raw provider value.
+      if (seal) { yield* closeSealedReasoning(state, []); return; }
       if (state.signature !== undefined && !state.redacted) {
         const signature = state.origin && state.origin !== "anthropic"
           ? encodeReasoning({ type: "reasoning", text: state.text, signature: state.signature, itemId: state.id, origin: state.origin }) : state.signature;
@@ -1052,13 +1110,14 @@ export class AnthropicResponse extends Response {
       }
       yield frame("content_block_stop", { index: state.index });
     }
-    const reasoningStart = (state: ReasoningState): string => frame("content_block_start", {
+    const reasoningStart = (state: ReasoningState): string | undefined => state.held ? undefined : frame("content_block_start", {
       index: state.index, content_block: state.redacted
         ? { type: "redacted_thinking", data: state.signature ?? "" } : { type: "thinking", thinking: "" },
     });
 
     for await (const ev of events) {
       assertStreamFamily(ev, "anthropic");
+      const bound = seal?.blocks.accept(ev);
       if (ev.type === "start") {
         id = ev.id || id;
         anthropic = pickFields(ev.anthropic ?? {}, RESPONSE_METADATA);
@@ -1077,8 +1136,8 @@ export class AnthropicResponse extends Response {
           yield* closeImplicit();
           const index = allocate(ev.index);
           textIndexes.set(ev.index, index);
-          const part = ev.part ?? { type: "text", text: "" };
-          yield frame("content_block_start", { index, content_block: partsToBlocks([part])[0] });
+          const part: ContentPart = ev.part ?? { type: "text", text: "" };
+          yield frame("content_block_start", { index, content_block: partsToBlocks([seal ? publicPart(part) : part])[0] });
           break;
         }
         case "text_delta": {
@@ -1099,20 +1158,23 @@ export class AnthropicResponse extends Response {
             yield* closeImplicit(); index = allocate(ev.index); textIndexes.set(ev.index, index);
             yield frame("content_block_start", { index, content_block: { type: "text", text: "" } });
           }
-          yield frame("content_block_delta", { index, delta: { type: "citations_delta", citation: ev.citation } });
+          yield frame("content_block_delta", { index, delta: { type: "citations_delta", citation: seal ? publicCitation(ev.citation) : ev.citation } });
           break;
         }
         case "text_stop": {
           const index = textIndexes.get(ev.index);
           if (index != null) { yield frame("content_block_stop", { index }); textIndexes.delete(ev.index); }
+          yield* companions(sealBlock(bound));
           break;
         }
         case "reasoning_start": {
           yield* closeImplicit();
-          const state: ReasoningState = { index: allocate(ev.index), text: "", signature: ev.signature, id: ev.id, origin: ev.origin, redacted: ev.redacted };
+          const state: ReasoningState = { index: allocate(ev.index), text: "", signature: ev.signature, id: ev.id, origin: ev.origin, redacted: ev.redacted,
+            ...(seal && (ev.redacted || ev.replay?.kind === "anthropic_redacted") ? { held: true, redacted: true } : {}) };
           if (ev.index == null) implicitReasoning = state;
           else reasoning.set(ev.index, state);
-          yield reasoningStart(state);
+          const start = reasoningStart(state);
+          if (start) yield start;
           break;
         }
         case "reasoning_delta": {
@@ -1122,7 +1184,7 @@ export class AnthropicResponse extends Response {
             state = { index: allocate(ev.index), text: "" };
             if (ev.index == null) implicitReasoning = state;
             else reasoning.set(ev.index, state);
-            yield reasoningStart(state);
+            yield reasoningStart(state)!;
           }
           if (!state.redacted) {
             state.text += ev.text;
@@ -1132,14 +1194,18 @@ export class AnthropicResponse extends Response {
         }
         case "reasoning_stop": {
           let state = ev.index == null ? implicitReasoning : reasoning.get(ev.index);
-          if (!state && (ev.signature !== undefined || ev.redacted)) {
+          if (!state && (ev.signature !== undefined || ev.redacted || ev.replay !== undefined)) {
             yield* closeImplicit();
-            state = { index: allocate(ev.index), text: "", signature: ev.signature, redacted: ev.redacted, id: ev.id, origin: ev.origin };
-            yield reasoningStart(state);
+            const redacted = ev.redacted || ev.replay?.kind === "anthropic_redacted";
+            state = { index: allocate(ev.index), text: "", signature: ev.signature, redacted: ev.redacted, id: ev.id, origin: ev.origin,
+              ...(seal && redacted ? { held: true, redacted: true } : {}) };
+            const start = reasoningStart(state);
+            if (start) yield start;
           }
           if (state) {
             state.signature = ev.signature ?? state.signature; state.id = ev.id ?? state.id; state.origin = ev.origin ?? state.origin;
-            yield* closeReasoning(state);
+            if (seal) yield* closeSealedReasoning(state, sealBlock(bound));
+            else yield* closeReasoning(state);
             if (ev.index == null) implicitReasoning = undefined;
             else reasoning.delete(ev.index);
           }
@@ -1159,15 +1225,17 @@ export class AnthropicResponse extends Response {
         case "tool_stop": {
           const index = toolMap.get(ev.index);
           if (index != null) { yield frame("content_block_stop", { index }); toolMap.delete(ev.index); }
+          yield* companions(sealBlock(bound));
           break;
         }
         case "content_part": {
           yield* closeImplicit();
-          for (const [offset, block] of partsToBlocks([ev.part]).entries()) {
+          for (const [offset, block] of partsToBlocks([seal ? publicPart(ev.part) : ev.part]).entries()) {
             const index = allocate(offset === 0 ? ev.index : undefined);
             yield frame("content_block_start", { index, content_block: block });
             yield frame("content_block_stop", { index });
           }
+          yield* companions(sealBlock(bound));
           break;
         }
         case "server_tool_start": {
@@ -1196,6 +1264,8 @@ export class AnthropicResponse extends Response {
           for (const state of reasoning.values()) yield* closeReasoning(state);
           for (const index of [...textIndexes.values(), ...toolMap.values(), ...serverToolIndexes.values()]) yield frame("content_block_stop", { index });
           reasoning.clear(); textIndexes.clear(); toolMap.clear(); serverToolIndexes.clear();
+          // The end record commits only the retained, finalized blocks (§6.3).
+          if (seal && sealed.length) yield* companions(seal.sealer.finish(retainedOrdinals(sealed, ev.stopReason)));
           if (ev.usage) usage = ev.usage;
           anthropic = { ...anthropic, ...pickFields(ev.anthropic ?? {}, RESPONSE_METADATA) };
           yield frame("message_delta", { delta: { ...anthropic,
