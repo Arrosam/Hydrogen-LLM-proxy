@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isRedactedReasoning, type ContentPart, type Message, type ServerToolResultPart, type Tool, type ToolChoice, type ToolResultPart, type ToolUsePart } from "../core/ir/content";
 import type { Family } from "../core/ir/params";
 import type { Request } from "../core/ir/request";
-import { buildRequest, parseRequest, publicCallId } from "../core/format/registry";
+import { buildRequest, parseRequest } from "../core/format/registry";
 import { googleWireToolCount } from "../core/format/google/request";
 import { buildErrorBody } from "../core/proxy/errors";
 import type { HttpTool } from "./toolHttp";
@@ -663,23 +663,6 @@ export function serverToolResponseContent(
     }
   }
   return content;
-}
-
-/**
- * Content as a client may see it: a Hydrogen-executed call and its
- * synthesized result show the public handle of the native call id (ARCH §6.5,
- * §6.6). Client calls get theirs from their binding at render. The private
- * history keeps the native ids.
- */
-export function withPublicLocalCallIds(content: ContentPart[]): ContentPart[] {
-  let changed = false;
-  const shown = content.map(part => {
-    const local = (part.type === "server_tool_result" || part.type === "tool_use") && !!part.hydrogenTool;
-    if (!local || publicCallId(part.id) === part.id) return part;
-    changed = true;
-    return { ...part, id: publicCallId(part.id) };
-  });
-  return changed ? shown : content;
 }
 
 export function collectServerToolCalls(history: Message[], matched: HostedServerTools): ServerToolCall[] {

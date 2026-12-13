@@ -18,7 +18,7 @@ import { parseService, isChatPipeline, isAgent, serviceCategory, serviceThinking
 import { runHostedTools, HostedRunError } from "../execution/hostedToolLoop";
 import { EXECUTION_REPLAY, generationOf, type Generation, type ModelService } from "../execution/modelService";
 import { countAttempts } from "../execution/serviceCall";
-import { collectServerToolCalls, serverToolDeclaration, serverToolParts, serverToolResponseContent, ServerToolPreflightError, validateServerToolInput, withPublicLocalCallIds } from "../execution/serverTools";
+import { collectServerToolCalls, serverToolDeclaration, serverToolParts, serverToolResponseContent, ServerToolPreflightError, validateServerToolInput } from "../execution/serverTools";
 import { withLiveTools, type ServiceSnapshot } from "../execution/serviceSnapshot";
 import { ResponseStateError, type ResponseRepo, type StoredResponse, type WireItem } from "../persistence/responseRepo";
 import type { HostedToolRepo } from "../persistence/hostedToolRepo";
@@ -390,9 +390,6 @@ export class ResponsesController {
             if (content.length) final = buildResponse(family, { ...final.data(), content });
           }
         }
-        // Local executions show public handles, never the native call ids.
-        const shownLocal = withPublicLocalCallIds(final.content);
-        if (shownLocal !== final.content) final = buildResponse(family, { ...final.data(), content: shownLocal });
         const replayError = stateless ? thinkingReplayError(final.content, serviceThinkingFormat(definition), run.value.family) : undefined;
         if (replayError) throw new ResponseStateError(replayError, 400);
         const response = final.withThinkingFormat(serviceThinkingFormat(definition));

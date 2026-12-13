@@ -171,7 +171,7 @@ export async function runHostedTools(
         const claimed = await options.onPendingToolExecution(call);
         if (!claimed.ok) fail(claimed.message, claimed.status, claimed.errorBody);
       }
-      await emit({ type: "hydrogen.tool.started", round, call_id: callId, model_call_id: publicCallId(call.id), name: call.name, arguments: call.input });
+      await emit({ type: "hydrogen.tool.started", round, call_id: callId, model_call_id: call.id, name: call.name, arguments: call.input });
       options.progress?.record("llm", "tool.start", `hosted tool ${call.name} started`);
       const validate = toolValidator(tool.parameters);
       // A call the budget refuses is reported AS a call, with the reason. The
@@ -194,7 +194,7 @@ export async function runHostedTools(
         const recorded = await options.onPendingToolExecution(call, canonicalResult);
         if (!recorded.ok) fail(recorded.message, recorded.status, recorded.errorBody);
       }
-      await emit({ type: "hydrogen.tool.completed", round, call_id: callId, model_call_id: publicCallId(call.id), name: call.name, ...result });
+      await emit({ type: "hydrogen.tool.completed", round, call_id: callId, model_call_id: call.id, name: call.name, ...result });
       options.progress?.record("llm", "tool.complete", `hosted tool ${call.name} ${result.isError ? "returned an error" : "completed"}`);
     }
     return results;
