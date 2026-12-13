@@ -36,7 +36,7 @@ import type { ModelServiceRow, Token } from "../db/schema";
 import { bestEffortLogger, redactQuery, type HttpRequestInfo } from "../observability/requestLogger";
 import { ProgressRecorder } from "../observability/progressRecorder";
 import { JsonKeepalive } from "./jsonKeepalive";
-import { generationDelivery } from "./responseWire";
+import { generationDelivery, presentedSealer } from "./responseWire";
 import type { ProxyDeps, ProxyReplay } from "./deps";
 
 /** Replay vocabulary of the client proxy (ARCH §6.5, §7). */
@@ -336,11 +336,14 @@ export class ProxyController {
     return ctx.binding && keyed ? this.deps.replay?.envelope.createSealer(ctx.binding, generation.source, generation.turn) : undefined;
   }
 
-  /** The client body of a buffered response, sealed for the client binding.
-   * A replay that cannot fit the carrier budgets yields a content-free error. */
-  private renderClientBody(ctx: RequestCtx, response: Response): { body: Record<string, unknown> } | { error: string; status: number } {
-    const sealer = this.sealerFor(ctx, responseGeneration(response.content));
-    try { return { body: response.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.thinkingFormat, ...ctx.presentation, ...(sealer ? { sealer } : {}) }) }; }
+  /** The client body of a buffered response: `presented` is rendered, the
+   * `captured` generation is sealed for the client binding (replay capture
+   * precedes presentation, ARCH §2.5). A replay that cannot fit the carrier
+   * budgets yields a content-free error. */
+  private renderClientBody(ctx: RequestCtx, captured: Response, presented: Response): { body: Record<string, unknown> } | { error: string; status: number } {
+    const generation = this.sealerFor(ctx, responseGeneration(captured.content));
+    const sealer = generation && presentedSealer(generation, captured, presented);
+    try { return { body: presented.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.thinkingFormat, ...ctx.presentation, ...(sealer ? { sealer } : {}) }) }; }
     catch (error) {
       if (!(error instanceof ReplayCapacityError)) throw error;
       return { error: ReplayCapacityError.MESSAGE, status: PROXY_REPLAY.CAPACITY_STATUS };
@@ -538,7 +541,7 @@ export class ProxyController {
       const shapedResponse = replayError ? value.response : value.response.withThinkingFormat(thinkingFormat);
       const answerError = replayError ?? missingAnswerFor(request, value.response) ??
         missingAnswerFor(request, shapedResponse);
-      const rendered = answerError ? undefined : this.renderClientBody(ctx, shapedResponse);
+      const rendered = answerError ? undefined : this.renderClientBody(ctx, value.response, shapedResponse);
       const responseError = answerError ?? (rendered && "error" in rendered ? rendered.error : undefined);
       const responseStatus = replayError ? 400 : rendered && "status" in rendered ? rendered.status : responseError ? 502 : 200;
       const clientBody = rendered && "body" in rendered ? rendered.body : buildErrorBody(ingress, responseStatus, responseError!);
