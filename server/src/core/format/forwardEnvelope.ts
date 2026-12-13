@@ -25,7 +25,7 @@ const WIRE = {
     signature: "signature", data: "data", id: "id", toolUseId: "tool_use_id" },
   chat: { details: "reasoning_details", toolCalls: "tool_calls", data: "data", format: "format", id: "id", toolCallId: "tool_call_id" },
   responses: { reasoning: "reasoning", functionCall: "function_call", message: "message", defaultType: "message",
-    encrypted: "encrypted_content", id: "id", textLists: ["summary", "content"], text: "text" },
+    encrypted: "encrypted_content", id: "id" },
 } as const;
 
 const BASE64_PREFIX = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -90,16 +90,21 @@ function replaceIdField(obj: Json, key: string): Json {
   return isReservedId(id) ? patch(obj, key, replacementToolId(id)) : obj;
 }
 
+/** Apply `rule` to `obj[key]`; null when the rule empties a list that had
+ * entries (a message left with no content is invalid upstream). */
+function mapOrDrop(obj: Json, key: string, rule: ItemRule): Json | null {
+  const next = mapList(obj, key, rule, true);
+  return next !== obj && next[key] === undefined ? null : next;
+}
+
 const A = WIRE.anthropic;
 function anthropicBlock(block: Json): Json | null {
   switch (block.type) {
+    // The envelope owns the whole block. Readable thinking is dropped with it: an
+    // unsigned thinking block is invalid on first-party Anthropic ("signature:
+    // Field required"), and 2.3.x has no per-provider replay policy.
     case A.redacted: return isEnvelopeValue(block[A.data]) ? null : block;
-    case A.thinking: {
-      if (!isEnvelopeValue(block[A.signature])) return block;
-      // Readable thinking stays and follows current unsigned rules; a carrier-only block goes.
-      const text = block[A.thinking];
-      return typeof text === "string" && text !== "" ? patch(block, A.signature, undefined) : null;
-    }
+    case A.thinking: return isEnvelopeValue(block[A.signature]) ? null : block;
     case A.toolUse: return replaceIdField(block, A.id);
     case A.toolResult: return replaceIdField(block, A.toolUseId);
     default: return block;
@@ -116,19 +121,12 @@ function chatMessage(message: Json): Json {
 }
 
 const R = WIRE.responses;
-function hasReadableText(item: Json): boolean {
-  return R.textLists.some(key => {
-    const list = item[key];
-    return Array.isArray(list) && list.some(part => isObject(part) && typeof part[R.text] === "string" && part[R.text] !== "");
-  });
-}
 function responsesItem(item: Json): Json | null {
   switch (item.type ?? R.defaultType) {
-    case R.reasoning: {
-      if (!isEnvelopeValue(item[R.encrypted])) return item;
-      const rest = patch(item, R.encrypted, undefined);
-      return hasReadableText(rest) ? rest : null;
-    }
+    // Removed whole even with a readable summary: without encrypted_content the
+    // item is unsigned thinking on an Anthropic upstream and an unresolvable
+    // item id on a store:false OpenAI upstream.
+    case R.reasoning: return isEnvelopeValue(item[R.encrypted]) ? null : item;
     // call_id is never an envelope and is untouched.
     case R.functionCall:
     case R.message: return isReservedId(item[R.id]) ? patch(item, R.id, undefined) : item;
@@ -137,7 +135,9 @@ function responsesItem(item: Json): Json | null {
 }
 
 const STRIPPERS: Record<Family, (body: Json) => Json> = {
-  anthropic: body => mapList(body, WIRE.messages, message => mapList(message, WIRE.content, anthropicBlock)),
+  // A turn emptied by the strip is removed, as normalizeMessages already does
+  // for the other families; Anthropic combines the consecutive same-role turns.
+  anthropic: body => mapList(body, WIRE.messages, message => mapOrDrop(message, WIRE.content, anthropicBlock)),
   openai_completion: body => mapList(body, WIRE.messages, chatMessage),
   openai_responses: body => mapList(body, WIRE.input, responsesItem),
 };
