@@ -78,15 +78,16 @@ export type PartReplay =
 
 export type PartReplayKind = PartReplay["kind"];
 
-/** The only upstream protocol each replay kind may be bound to and replayed on. */
-export const REPLAY_PROTOCOL: Readonly<Record<PartReplayKind, Family>> = Object.freeze({
+/** The only upstream protocol each replay kind may be bound to and replayed on.
+ * Literal-typed so core/envelope/records.ts can check its mirror exactly. */
+export const REPLAY_PROTOCOL = Object.freeze({
   anthropic_signature: "anthropic",
   anthropic_redacted: "anthropic",
   anthropic_native: "anthropic",
   responses_item: "openai_responses",
   google_signature: "google_generative_ai",
   chat_details: "openai_completion",
-});
+} as const satisfies Record<PartReplayKind, Family>);
 
 /** Call identity of a bound tool call. `publicId` is the short public handle
  * clients see and echo; `nativeId` is the producer's own id, absent when the

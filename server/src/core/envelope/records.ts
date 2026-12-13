@@ -1,9 +1,33 @@
 import crypto from "node:crypto";
-import { GENERATION_TURN_BYTES, type ContentPart } from "../ir/content";
-import { FAMILIES, type Family } from "../ir/params";
-import { REPLAY_PROTOCOL, type AssistantSource, type BlockBinding, type CallBinding, type PartReplay, type PartReplayKind,
-  type ResponsesReplayItemKind } from "../ir/producer";
+import type { ContentPart, GENERATION_TURN_BYTES } from "../ir/content";
+import type { Family } from "../ir/params";
+import type { AssistantSource, BlockBinding, CallBinding, PartReplay, PartReplayKind, REPLAY_PROTOCOL,
+  ResponsesReplayItemKind } from "../ir/producer";
 import { ENVELOPE_LIMITS, FRAGMENT_SLICE_BYTES, MAX_FRAME_PLAINTEXT_BYTES } from "./limits";
+
+/**
+ * Compile-checked mirrors of core/ir constants the record validator needs at
+ * runtime. ARCH §1.1 lets core/envelope import core/ir TYPES only, so the
+ * values are restated here; each is typed against its source constant
+ * (`FAMILIES` via `Family` in core/ir/params.ts, `REPLAY_PROTOCOL` in
+ * core/ir/producer.ts, `GENERATION_TURN_BYTES` in core/ir/content.ts) and tsc
+ * rejects any missing, extra or different value.
+ */
+export const ENVELOPE_IR_MIRROR = Object.freeze({
+  FAMILIES: Object.freeze(Object.keys({
+    openai_completion: true, anthropic: true, openai_responses: true, google_generative_ai: true,
+  } satisfies Record<Family, true>) as Family[]),
+  REPLAY_PROTOCOL: Object.freeze({
+    anthropic_signature: "anthropic",
+    anthropic_redacted: "anthropic",
+    anthropic_native: "anthropic",
+    responses_item: "openai_responses",
+    google_signature: "google_generative_ai",
+    chat_details: "openai_completion",
+  } as const satisfies typeof REPLAY_PROTOCOL),
+  GENERATION_TURN_BYTES: 16 satisfies typeof GENERATION_TURN_BYTES,
+});
+const { FAMILIES, REPLAY_PROTOCOL: REPLAY_PROTOCOL_MIRROR } = ENVELOPE_IR_MIRROR;
 
 /**
  * The neutral v2 record schema of the portable envelope (ARCH §6.1): block,
@@ -16,7 +40,7 @@ export const RECORD_SCHEMA = Object.freeze({
   VERSION: 2,
   TYPE: Object.freeze({ BLOCK: "block", END: "end", FRAGMENT: "fragment" } as const),
   /** A generation id from newGenerationTurn() (core/ir/content.ts): lowercase hex. */
-  TURN_ID_PATTERN: new RegExp(`^[0-9a-f]{${GENERATION_TURN_BYTES * 2}}$`),
+  TURN_ID_PATTERN: new RegExp(`^[0-9a-f]{${ENVELOPE_IR_MIRROR.GENERATION_TURN_BYTES * 2}}$`),
   HASH: "sha256",
   HASH_ENCODING: "hex",
   HASH_PATTERN: /^[0-9a-f]{64}$/,
@@ -269,7 +293,7 @@ function isLegalReplay(replay: unknown, kind: BlockKind, protocol: Family, text:
   const replayKind = replay.kind as PartReplayKind;
   const shape = REPLAY_SHAPES[replayKind];
   if (!hasShape(replay, shape.required, shape.optional)) return false;
-  if (REPLAY_PROTOCOL[replayKind] !== protocol || !REPLAY_PART_KINDS[replayKind].includes(kind)) return false;
+  if (REPLAY_PROTOCOL_MIRROR[replayKind] !== protocol || !REPLAY_PART_KINDS[replayKind].includes(kind)) return false;
   if (replayKind === "responses_item" && RESPONSES_ITEM_PART_KIND[replay.itemKind as ResponsesReplayItemKind] !== kind) return false;
   return replayKind !== "anthropic_redacted" || text === "";
 }
