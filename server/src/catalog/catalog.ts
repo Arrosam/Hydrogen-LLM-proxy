@@ -1,8 +1,10 @@
 import { familyForProviderType, type Family } from "../core/format/family";
 import { parseAnthropicVersion, type AnthropicVersion } from "../core/format/anthropicVersion";
+import { resolveReplayPolicy } from "../core/context/policy";
+import type { ResolvedReplayTarget } from "../core/context/types";
 import {
   buildHeaders,
-  chatUrl,
+  chatUrls,
   providerEndpoints,
   type ProviderEndpoint,
   type UpstreamProvider,
@@ -12,12 +14,15 @@ import type { ProviderRepo } from "../persistence/providerRepo";
 import type { MappingRepo } from "../persistence/mappingRepo";
 import type { Model, ModelProvider as Mapping, Provider } from "../db/schema";
 
-/** A resolved upstream target: everything a send needs to reach one provider. */
-export interface ResolvedTarget {
+/** A resolved upstream target: everything a send needs to reach one provider,
+ * plus its producer identity, replay policy and per-mode URLs (ARCH §3, §4.4). */
+export interface ResolvedTarget extends ResolvedReplayTarget {
   family: Family;
   /** The chosen endpoint's effective format version, never a client header. */
   anthropicVersion?: AnthropicVersion;
   upstreamModel: string;
+  /** The buffered generation URL (`urls.buffered`); kept until the round trip
+   * picks from `urls` by mode (cards C9, C13). */
   url: string;
   headers: Record<string, string>;
   /** The provider's hard output-token cap, if configured. */
@@ -178,11 +183,15 @@ export class Catalog {
       anthropicVersion: chosen.anthropicVersion ?? null,
     };
     const family = familyForProviderType(chosen.type);
+    const urls = chatUrls(upstream, mapping.upstreamModel);
     return {
       family,
       ...(family === "anthropic" ? { anthropicVersion: parseAnthropicVersion(chosen.anthropicVersion) } : {}),
       upstreamModel: mapping.upstreamModel,
-      url: chatUrl(upstream),
+      producer: { protocol: family, provider: this.providers.producerKey(provider.id, chosen.baseUrl), model: mapping.upstreamModel },
+      policy: resolveReplayPolicy(provider.replayPolicy ?? null),
+      urls,
+      url: urls.buffered,
       headers: buildHeaders(upstream),
       providerMaxOutputTokens: provider.maxOutputTokens ?? undefined,
       modelName: model.name,
