@@ -34,6 +34,8 @@ import { MAX_TOOL_ARGUMENT_BYTES, parseToolArguments, UpstreamStreamError } from
 import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
+import type { PartReplay } from "../ir/producer";
+import { extractNativeFields } from "../context/protocols/anthropic";
 import { WireRequest } from "./base";
 
 const GA_NATIVE_BLOCKS = new Set(["search_result", "tool_reference", "browser_state", "container_upload"]);
@@ -588,6 +590,194 @@ export class AnthropicRequest extends WireRequest {
   }
 }
 
+/** SSE event names of this wire's stream. */
+const WIRE_EVENT = Object.freeze({
+  messageStart: "message_start", blockStart: "content_block_start", blockDelta: "content_block_delta",
+  blockStop: "content_block_stop", messageDelta: "message_delta", messageStop: "message_stop", error: "error",
+});
+
+type BlockState = { block: Record<string, unknown>; args: string[]; hasDelta: boolean; highSurrogate: boolean };
+
+/** The native replay of a closed thinking/redacted block, unless its value is a
+ * legacy Hydrogen v1 envelope (that one restores old fields only). */
+function reasoningReplay(block: Record<string, unknown>): PartReplay | undefined {
+  const redacted = block.type === "redacted_thinking";
+  const value = redacted ? block.data : block.signature;
+  if (typeof value !== "string" || decodeReasoning(value)) return undefined;
+  if (redacted) return value ? { kind: "anthropic_redacted", data: value } : undefined;
+  return { kind: "anthropic_signature", signature: value };
+}
+
+/** The allowlisted private fields of a native block as replay (ARCH §2.4). */
+function nativeReplay(block: Record<string, unknown>): PartReplay | undefined {
+  const { native } = extractNativeFields(block);
+  return native ? { kind: "anthropic_native", fields: native } : undefined;
+}
+
+/**
+ * The upstream stream state machine, fed one wire event at a time. Shared by
+ * live streams and buffered bodies so both yield identical canonical events.
+ */
+class AnthropicEventParser {
+  done = false;
+  private stopReason: StopReason = null;
+  private rawUsage: Record<string, unknown> = {};
+  private anthropic: Record<string, unknown> = {};
+  /** First message_start wins; see the duplicate guard below. */
+  private started = false;
+  private readonly blocks = new Map<number, BlockState>();
+  private argumentBytes = 0;
+
+  private checkArguments(): void {
+    if (this.argumentBytes > MAX_TOOL_ARGUMENT_BYTES) throw new UpstreamStreamError("Upstream tool arguments exceed the 25 MiB limit");
+  }
+
+  private appendArguments(state: BlockState, text: string): void {
+    let added = Buffer.byteLength(text);
+    if (text) {
+      const first = text.charCodeAt(0), last = text.charCodeAt(text.length - 1);
+      if (state.highSurrogate) added += first >= 0xdc00 && first <= 0xdfff ? 1 : 3;
+      state.highSurrogate = last >= 0xd800 && last <= 0xdbff;
+      if (state.highSurrogate) added -= 3;
+    }
+    this.argumentBytes += added;
+    this.checkArguments();
+    state.args.push(text); state.hasDelta = true;
+  }
+
+  private accounting(data: Record<string, unknown>): void {
+    this.rawUsage = mergeUsageSnapshot(this.rawUsage, data.usage);
+    this.anthropic = { ...this.anthropic, ...pickFields(data, RESPONSE_METADATA) };
+    if (Object.hasOwn(data, "stop_reason")) this.stopReason = stopReasonToStop(data.stop_reason as string | null);
+  }
+
+  *frame(type: string, data: Record<string, unknown>): Generator<StreamEvent> {
+    if (type === WIRE_EVENT.error || data.error != null) {
+      yield { ...providerErrorEvent(data.error ?? data, usageOf(this.rawUsage)), anthropic: this.anthropic };
+      this.done = true;
+      return;
+    }
+    switch (type) {
+      case WIRE_EVENT.messageStart: {
+        // A second message_start is malformed upstream data. The stream has
+        // already announced its identity and usage, so resetting them would
+        // rewrite accounting the client already saw (and emit a second
+        // `start`). DSH rejects the duplicate; the proxy keeps the first.
+        if (this.started) break;
+        this.started = true;
+        const message = (data.message ?? {}) as Record<string, unknown>;
+        this.accounting(message);
+        const usage = usageOf(this.rawUsage);
+        yield { type: "start", id: String(message.id ?? genId("msg")), model: String(message.model ?? ""), created: nowSeconds(),
+          inputTokens: usage.promptTokens, cachedInputTokens: usage.cachedInputTokens,
+          cacheCreationInputTokens: usage.cacheCreationInputTokens, usage, anthropic: this.anthropic };
+        break;
+      }
+      case WIRE_EVENT.blockStart: {
+        const index = num(data.index);
+        const block = structuredClone((data.content_block ?? {}) as Record<string, unknown>);
+        this.blocks.set(index, { block, args: [], hasDelta: false, highSurrogate: false });
+        if (block.type === "tool_use") {
+          yield { type: "tool_start", index, id: String(block.id ?? genId("toolu")), name: String(block.name ?? ""), family: "anthropic",
+            ...(CALL_METADATA.some(key => Object.hasOwn(block, key)) ? { anthropic: pickFields(block, CALL_METADATA) } : {}) };
+        } else if (block.type === "text") {
+          yield { type: "text_start", index, part: { type: "text", text: "",
+            ...(Array.isArray(block.citations) ? { citations: [] } : {}),
+            ...(block.cache_control != null ? { cacheControl: block.cache_control } : {}) } };
+          if (typeof block.text === "string" && block.text) yield { type: "text_delta", index, text: block.text };
+          for (const citation of Array.isArray(block.citations) ? block.citations : []) yield { type: "citations_delta", index, citation };
+        } else if (block.type === "thinking" || block.type === "redacted_thinking") {
+          const redacted = block.type === "redacted_thinking";
+          const signature = redacted ? block.data : block.signature;
+          // A redacted block's whole payload arrives here (ARCH §2.5).
+          const replay = redacted ? reasoningReplay(block) : undefined;
+          yield { type: "reasoning_start", index, origin: "anthropic",
+            ...(typeof signature === "string" ? { signature } : {}), ...(redacted ? { redacted: true } : {}), ...(replay ? { replay } : {}) };
+          if (!redacted && typeof block.thinking === "string" && block.thinking) yield { type: "reasoning_delta", index, text: block.thinking };
+        }
+        break;
+      }
+      case WIRE_EVENT.blockDelta: {
+        const index = num(data.index);
+        const state = this.blocks.get(index);
+        if (!state) break;
+        const delta = (data.delta ?? {}) as Record<string, unknown>;
+        if (state.block.type === "text" && delta.type === "text_delta" && typeof delta.text === "string") {
+          yield { type: "text_delta", index, text: delta.text };
+        } else if (state.block.type === "text" && delta.type === "citations_delta" && Object.hasOwn(delta, "citation")) {
+          // Kept on the block so its close can capture the private citation fields.
+          state.block.citations = [...(Array.isArray(state.block.citations) ? state.block.citations : []), delta.citation];
+          yield { type: "citations_delta", index, citation: delta.citation };
+        } else if (state.block.type === "thinking" && delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          yield { type: "reasoning_delta", index, text: delta.thinking };
+        } else if (state.block.type === "thinking" && delta.type === "signature_delta" && typeof delta.signature === "string") {
+          state.block.signature = String(state.block.signature ?? "") + delta.signature;
+        } else if ((state.block.type === "tool_use" || state.block.type === "server_tool_use") && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          this.appendArguments(state, delta.partial_json);
+          if (state.block.type === "tool_use") yield { type: "tool_args_delta", index, delta: delta.partial_json };
+        }
+        // Unknown event/delta extensions are ignored, never interpreted as text.
+        break;
+      }
+      case WIRE_EVENT.blockStop: {
+        const index = num(data.index);
+        const state = this.blocks.get(index);
+        if (!state) break;
+        this.blocks.delete(index);
+        yield* this.closeBlock(index, state);
+        break;
+      }
+      case WIRE_EVENT.messageDelta: {
+        this.accounting(data);
+        this.accounting((data.delta ?? {}) as Record<string, unknown>);
+        yield { type: "usage", usage: usageOf(this.rawUsage) };
+        break;
+      }
+      case WIRE_EVENT.messageStop:
+        this.accounting(data);
+        yield { type: "finish", stopReason: this.stopReason, usage: usageOf(this.rawUsage), anthropic: this.anthropic,
+          ...(this.blocks.size ? { incomplete: true } : {}) };
+        this.done = true;
+        break;
+    }
+  }
+
+  private *closeBlock(index: number, state: BlockState): Generator<StreamEvent> {
+    const block = state.block;
+    if (block.type === "tool_use" || block.type === "server_tool_use") {
+      if (state.highSurrogate) { this.argumentBytes += 3; this.checkArguments(); }
+      const args = state.hasDelta ? state.args.join("") : JSON.stringify(block.input ?? {});
+      if (!state.hasDelta) { this.argumentBytes += Buffer.byteLength(args); this.checkArguments(); }
+      // A client tool call is validated at the terminal finish
+      // (guardToolArguments): only the stop reason tells a max-tokens cut,
+      // whose call is dropped, from malformed JSON. A server tool block is
+      // complete content now, so it is parsed here.
+      if (block.type === "server_tool_use") block.input = parseToolArguments(args);
+      if (block.type === "tool_use") {
+        if (!state.hasDelta) yield { type: "tool_args_delta", index, delta: args };
+        yield { type: "tool_stop", index };
+      } else yield { type: "content_part", index, part: nativeBlock(block) };
+    } else if (block.type === "text") {
+      const replay = nativeReplay(block);
+      yield { type: "text_stop", index, ...(replay ? { replay } : {}) };
+    } else if (block.type === "thinking" || block.type === "redacted_thinking") {
+      const signature = block.type === "redacted_thinking" ? block.data : block.signature;
+      const legacy = typeof signature === "string" ? decodeReasoning(signature) : null;
+      const replay = reasoningReplay(block);
+      yield { type: "reasoning_stop", index, origin: legacy?.origin ?? "anthropic", id: legacy?.itemId,
+        ...(typeof signature === "string" ? { signature: legacy?.signature ?? signature } : {}),
+        ...(block.type === "redacted_thinking" ? { redacted: true } : {}), ...(replay ? { replay } : {}) };
+    } else yield { type: "content_part", index, part: nativeBlock(block) };
+  }
+
+  /** EOF, including a stream with only metadata, never proves completion. */
+  *end(): Generator<StreamEvent> {
+    if (this.done) return;
+    this.done = true;
+    yield { type: "finish", stopReason: this.stopReason, usage: usageOf(this.rawUsage), anthropic: this.anthropic, incomplete: true };
+  }
+}
+
 export class AnthropicResponse extends Response {
   readonly family = "anthropic" as const;
 
@@ -667,35 +857,7 @@ export class AnthropicResponse extends Response {
   }
 
   static async *parseStream(readable: AsyncIterable<Buffer | string>): AsyncGenerator<StreamEvent> {
-    let stopReason: StopReason = null;
-    let rawUsage: Record<string, unknown> = {};
-    let anthropic: Record<string, unknown> = {};
-    // First message_start wins; see the duplicate guard below.
-    let started = false;
-    type BlockState = { block: Record<string, unknown>; args: string[]; hasDelta: boolean; highSurrogate: boolean };
-    const blocks = new Map<number, BlockState>();
-    let argumentBytes = 0;
-    const checkArguments = (): void => {
-      if (argumentBytes > MAX_TOOL_ARGUMENT_BYTES) throw new UpstreamStreamError("Upstream tool arguments exceed the 25 MiB limit");
-    };
-    const appendArguments = (state: BlockState, text: string): void => {
-      let added = Buffer.byteLength(text);
-      if (text) {
-        const first = text.charCodeAt(0), last = text.charCodeAt(text.length - 1);
-        if (state.highSurrogate) added += first >= 0xdc00 && first <= 0xdfff ? 1 : 3;
-        state.highSurrogate = last >= 0xd800 && last <= 0xdbff;
-        if (state.highSurrogate) added -= 3;
-      }
-      argumentBytes += added;
-      checkArguments();
-      state.args.push(text); state.hasDelta = true;
-    };
-    const accounting = (data: Record<string, unknown>): void => {
-      rawUsage = mergeUsageSnapshot(rawUsage, data.usage);
-      anthropic = { ...anthropic, ...pickFields(data, RESPONSE_METADATA) };
-      if (Object.hasOwn(data, "stop_reason")) stopReason = stopReasonToStop(data.stop_reason as string | null);
-    };
-
+    const parser = new AnthropicEventParser();
     for await (const frame of parseSSE(readable)) {
       // Some compatible gateways end the body with OpenAI's sentinel even on
       // this wire; it terminates the stream either way, and without a
@@ -703,112 +865,33 @@ export class AnthropicResponse extends Response {
       if (frame.data.trim() === "[DONE]") break;
       const data = frameData(frame);
       if (!data) continue;
-      const type = frame.event ?? String(data.type ?? "");
-      if (type === "error" || data.error != null) {
-        yield { ...providerErrorEvent(data.error ?? data, usageOf(rawUsage)), anthropic };
-        return;
-      }
-      switch (type) {
-        case "message_start": {
-          // A second message_start is malformed upstream data. The stream has
-          // already announced its identity and usage, so resetting them would
-          // rewrite accounting the client already saw (and emit a second
-          // `start`). DSH rejects the duplicate; the proxy keeps the first.
-          if (started) break;
-          started = true;
-          const message = (data.message ?? {}) as Record<string, unknown>;
-          accounting(message);
-          const usage = usageOf(rawUsage);
-          yield { type: "start", id: String(message.id ?? genId("msg")), model: String(message.model ?? ""), created: nowSeconds(),
-            inputTokens: usage.promptTokens, cachedInputTokens: usage.cachedInputTokens,
-            cacheCreationInputTokens: usage.cacheCreationInputTokens, usage, anthropic };
-          break;
-        }
-        case "content_block_start": {
-          const index = num(data.index);
-          const block = structuredClone((data.content_block ?? {}) as Record<string, unknown>);
-          blocks.set(index, { block, args: [], hasDelta: false, highSurrogate: false });
-          if (block.type === "tool_use") {
-            yield { type: "tool_start", index, id: String(block.id ?? genId("toolu")), name: String(block.name ?? ""), family: "anthropic",
-              ...(CALL_METADATA.some(key => Object.hasOwn(block, key)) ? { anthropic: pickFields(block, CALL_METADATA) } : {}) };
-          } else if (block.type === "text") {
-            yield { type: "text_start", index, part: { type: "text", text: "",
-              ...(Array.isArray(block.citations) ? { citations: [] } : {}),
-              ...(block.cache_control != null ? { cacheControl: block.cache_control } : {}) } };
-            if (typeof block.text === "string" && block.text) yield { type: "text_delta", index, text: block.text };
-            for (const citation of Array.isArray(block.citations) ? block.citations : []) yield { type: "citations_delta", index, citation };
-          } else if (block.type === "thinking" || block.type === "redacted_thinking") {
-            const redacted = block.type === "redacted_thinking";
-            const signature = redacted ? block.data : block.signature;
-            yield { type: "reasoning_start", index, origin: "anthropic",
-              ...(typeof signature === "string" ? { signature } : {}), ...(redacted ? { redacted: true } : {}) };
-            if (!redacted && typeof block.thinking === "string" && block.thinking) yield { type: "reasoning_delta", index, text: block.thinking };
-          }
-          break;
-        }
-        case "content_block_delta": {
-          const index = num(data.index);
-          const state = blocks.get(index);
-          if (!state) break;
-          const delta = (data.delta ?? {}) as Record<string, unknown>;
-          if (state.block.type === "text" && delta.type === "text_delta" && typeof delta.text === "string") {
-            yield { type: "text_delta", index, text: delta.text };
-          } else if (state.block.type === "text" && delta.type === "citations_delta" && Object.hasOwn(delta, "citation")) {
-            yield { type: "citations_delta", index, citation: delta.citation };
-          } else if (state.block.type === "thinking" && delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-            yield { type: "reasoning_delta", index, text: delta.thinking };
-          } else if (state.block.type === "thinking" && delta.type === "signature_delta" && typeof delta.signature === "string") {
-            state.block.signature = String(state.block.signature ?? "") + delta.signature;
-          } else if ((state.block.type === "tool_use" || state.block.type === "server_tool_use") && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-            appendArguments(state, delta.partial_json);
-            if (state.block.type === "tool_use") yield { type: "tool_args_delta", index, delta: delta.partial_json };
-          }
-          // Unknown event/delta extensions are ignored, never interpreted as text.
-          break;
-        }
-        case "content_block_stop": {
-          const index = num(data.index);
-          const state = blocks.get(index);
-          if (!state) break;
-          blocks.delete(index);
-          const block = state.block;
-          if (block.type === "tool_use" || block.type === "server_tool_use") {
-            if (state.highSurrogate) { argumentBytes += 3; checkArguments(); }
-            const args = state.hasDelta ? state.args.join("") : JSON.stringify(block.input ?? {});
-            if (!state.hasDelta) { argumentBytes += Buffer.byteLength(args); checkArguments(); }
-            // A client tool call is validated at the terminal finish
-            // (guardToolArguments): only the stop reason tells a max-tokens cut,
-            // whose call is dropped, from malformed JSON. A server tool block is
-            // complete content now, so it is parsed here.
-            if (block.type === "server_tool_use") block.input = parseToolArguments(args);
-            if (block.type === "tool_use") {
-              if (!state.hasDelta) yield { type: "tool_args_delta", index, delta: args };
-              yield { type: "tool_stop", index };
-            } else yield { type: "content_part", index, part: nativeBlock(block) };
-          } else if (block.type === "text") yield { type: "text_stop", index };
-          else if (block.type === "thinking" || block.type === "redacted_thinking") {
-            const signature = block.type === "redacted_thinking" ? block.data : block.signature;
-            const replay = typeof signature === "string" ? decodeReasoning(signature) : null;
-            yield { type: "reasoning_stop", index, origin: replay?.origin ?? "anthropic", id: replay?.itemId,
-              ...(typeof signature === "string" ? { signature: replay?.signature ?? signature } : {}),
-              ...(block.type === "redacted_thinking" ? { redacted: true } : {}) };
-          } else yield { type: "content_part", index, part: nativeBlock(block) };
-          break;
-        }
-        case "message_delta": {
-          accounting(data);
-          accounting((data.delta ?? {}) as Record<string, unknown>);
-          yield { type: "usage", usage: usageOf(rawUsage) };
-          break;
-        }
-        case "message_stop":
-          accounting(data);
-          yield { type: "finish", stopReason, usage: usageOf(rawUsage), anthropic, ...(blocks.size ? { incomplete: true } : {}) };
-          return;
-      }
+      yield* parser.frame(frame.event ?? String(data.type ?? ""), data);
+      if (parser.done) return;
     }
-    // EOF, including a stream with only metadata, never proves completion.
-    yield { type: "finish", stopReason, usage: usageOf(rawUsage), anthropic, incomplete: true };
+    yield* parser.end();
+  }
+
+  /**
+   * A buffered upstream body as the SAME canonical events its stream would
+   * produce (ARCH §2.5, manager ruling 1): the body is replayed through the
+   * stream parser as one message_start, a start/stop pair per block and a
+   * message_stop, so per-part replay rides the block-closing events.
+   */
+  static *events(body: Record<string, unknown>): Generator<StreamEvent> {
+    const parser = new AnthropicEventParser();
+    const { content, ...message } = body;
+    const blocks = Array.isArray(content) ? content : [];
+    const frames: Array<[string, Record<string, unknown>]> = [
+      [WIRE_EVENT.messageStart, { message }],
+      ...blocks.flatMap((block, index): Array<[string, Record<string, unknown>]> => [
+        [WIRE_EVENT.blockStart, { index, content_block: block }], [WIRE_EVENT.blockStop, { index }]]),
+      [WIRE_EVENT.messageStop, {}],
+    ];
+    for (const [type, data] of frames) {
+      yield* parser.frame(type, data);
+      if (parser.done) return;
+    }
+    yield* parser.end();
   }
 
   static async *serializeStream(events: AsyncGenerator<StreamEvent>, ctx: StreamContext): AsyncGenerator<string> {
