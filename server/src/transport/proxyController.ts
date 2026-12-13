@@ -36,7 +36,7 @@ import type { ModelServiceRow, Token } from "../db/schema";
 import { bestEffortLogger, type HttpRequestInfo } from "../observability/requestLogger";
 import { ProgressRecorder } from "../observability/progressRecorder";
 import { JsonKeepalive } from "./jsonKeepalive";
-import { generationStreamContext } from "./responseWire";
+import { generationDelivery } from "./responseWire";
 import type { ProxyDeps, ProxyReplay } from "./deps";
 
 /** Replay vocabulary of the client proxy (ARCH §6.5, §7). */
@@ -670,14 +670,17 @@ export class ProxyController {
    * reflects delivery failure. */
   private async relay(reply: FastifyReply, ctx: RequestCtx, value: StreamValue, o: { attempts: number; attemptPath: unknown; committed?: boolean }): Promise<void> {
     const acc: StreamAccumulator = newAccumulator();
-    const validated = requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family));
+    const generation = generationOf(value);
+    const delivery = generationDelivery({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat }, generation, g => this.sealerFor(ctx, g));
+    // The generation's blocks are captured before any presentation filter, so
+    // reasoning the client does not see is still sealed for its producer.
+    const validated = delivery.observe(requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family)));
     const events = value.dropReasoning ? withoutReasoning(validated) : validated;
     // Shaped BEFORE the tap, so the log records the copy the client actually
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.
     const shaped = withThinkingFormat(events, ctx.thinkingFormat);
-    const generation = generationOf(value);
-    const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), generationStreamContext({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat }, generation, g => this.sealerFor(ctx, g)), generation?.calls);
+    const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), delivery.ctx, generation?.calls);
 
     // Capture the upstream body now and drop it. The log row for a stream is
     // written when the last chunk has been relayed, which can be minutes later;
