@@ -10,14 +10,11 @@ import type { Family } from "../../../src/core/ir/params";
 export const CARDS = Object.freeze({
   /** Cards merged into feat/dsh-mode-rewrite at the tested commit. */
   IMPLEMENTED: Object.freeze(["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C9", "C10", "C11", "C12"]),
-  /** What each not-yet-merged card provides, for the pending tags. */
+  /** What each card outside IMPLEMENTED provides, for the pending tags. C7 and
+   * C8 are merged but stay pending until their gated suites pass. */
   PROVIDES: Object.freeze({
     C7: "Responses codec + rules",
     C8: "Google codec + rules",
-    C9: "pipeline wiring (restore, project per attempt, stamping)",
-    C10: "provider policy / presets / catalog",
-    C11: "Google ingress routes",
-    C12: "stateful history + migration + backup",
     C13: "removal and closure",
   } as Record<string, string>),
 });

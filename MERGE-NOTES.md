@@ -38,6 +38,9 @@
 
 ## Residual risks (not changed by this merge)
 
+- **CLOSED on `feat/dsh-mode-rewrite` (card C6, owner decision O7; closure recorded by C13).** `OpenAICompletionResponse.serializeStream`
+  now maps each new canonical tool index to the next ordinal (`ToolOrdinals` in `server/src/core/format/completion.ts`)
+  for both `tool_start` and `tool_args_delta`; the canonical index is unchanged. The original entry follows for history.
 - **Chat Completions `tool_calls[].index` is not 0-based / sequential (deferred to the rewrite; not fixed here).**
   - Where it is emitted: `OpenAICompletionResponse.serializeStream` in `server/src/core/format/completion.ts`,
     cases `"tool_start"` and `"tool_args_delta"`, which copy the canonical event's `ev.index` straight into
