@@ -8,7 +8,6 @@ import type { AnthropicVersion } from "../core/format/anthropicVersion";
 import type { ProviderType } from "../core/format/family";
 import type { EgressProxy } from "../core/upstream/egress/types";
 import type { ReplayPolicy } from "../core/context/policy";
-import { ReplayKeyring } from "../security/replayKeys";
 
 export interface ProviderInput extends ProviderEndpointConfig {
   name: string;
@@ -46,18 +45,12 @@ export interface PublicProvider {
 
 /** Provider persistence + key (de)cryption. The master key is injected. */
 export class ProviderRepo {
-  /** Derives the opaque producer key (ARCH §3) from the same master key that
-   * encrypts provider credentials; never serialized. */
-  private readonly keyring: ReplayKeyring;
-
   constructor(
     private readonly db: DB,
     private readonly masterKey: Buffer,
     /** Resolves a provider's egress proxy. Omitted = every provider is direct. */
     private readonly proxies?: { forProvider(id: number | null | undefined): EgressProxy | null },
-  ) {
-    this.keyring = new ReplayKeyring(masterKey);
-  }
+  ) {}
 
   list(): Provider[] {
     return this.db.select().from(providers).all();
@@ -138,12 +131,6 @@ export class ProviderRepo {
       enabled: p.enabled,
       createdAt: asMillis(p.createdAt),
     };
-  }
-
-  /** Opaque producer key of one endpoint of a provider row (ARCH §3): same row
-   * and base URL give the same key; another base URL or master key does not. */
-  producerKey(providerId: number, baseUrl: string): string {
-    return this.keyring.producerKey(providerId, baseUrl);
   }
 
   /**

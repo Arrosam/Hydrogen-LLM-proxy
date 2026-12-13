@@ -1,6 +1,8 @@
 import { familyForProviderType, type Family } from "../core/format/family";
 import { parseAnthropicVersion, type AnthropicVersion } from "../core/format/anthropicVersion";
+import crypto from "node:crypto";
 import { resolveReplayPolicy } from "../core/context/policy";
+import { REPLAY_KEY_DERIVATION, ReplayKeyring } from "../security/replayKeys";
 import type { ResolvedReplayTarget } from "../core/context/types";
 import {
   buildHeaders,
@@ -84,6 +86,14 @@ export class Catalog {
     private readonly models: ModelRepo,
     private readonly providers: ProviderRepo,
     private readonly mappings: MappingRepo,
+    /**
+     * Derives each target's opaque producer key (ARCH §3). The composition root
+     * passes the keyring of PROXY_MASTER_KEY so keys are stable across restarts
+     * and instances. Omitted = a fresh random key for this instance only: keys
+     * stay unforgeable and distinct per provider, but native replay then does
+     * not survive a restart (it degrades like a master-key change, ARCH §6.6).
+     */
+    private readonly keyring: ReplayKeyring = new ReplayKeyring(crypto.randomBytes(REPLAY_KEY_DERIVATION.KEY_BYTES)),
   ) {}
 
   /**
@@ -188,7 +198,7 @@ export class Catalog {
       family,
       ...(family === "anthropic" ? { anthropicVersion: parseAnthropicVersion(chosen.anthropicVersion) } : {}),
       upstreamModel: mapping.upstreamModel,
-      producer: { protocol: family, provider: this.providers.producerKey(provider.id, chosen.baseUrl), model: mapping.upstreamModel },
+      producer: { protocol: family, provider: this.keyring.producerKey(provider.id, chosen.baseUrl), model: mapping.upstreamModel },
       policy: resolveReplayPolicy(provider.replayPolicy ?? null),
       urls,
       url: urls.buffered,
