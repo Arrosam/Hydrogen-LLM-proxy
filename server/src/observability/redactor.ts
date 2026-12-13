@@ -6,6 +6,8 @@ const REDACT_HEADERS = new Set([
   "set-cookie",
   "proxy-authorization",
   "api-key",
+  // Google client and upstream API key (ARCH §8.2).
+  "x-goog-api-key",
 ]);
 
 /**
