@@ -25,7 +25,7 @@ import {
   type GooglePart,
 } from "./parts";
 import { rewriteConstAsEnum } from "./schema";
-import { googleThinkingConfig, parseThinkingConfig } from "./thinking";
+import { defaultThinkingConfig, googleThinkingConfig, parseThinkingConfig } from "./thinking";
 
 /** Fixed values of the Google request codec (ARCH §5.4 "Request"). */
 export const GOOGLE_REQUEST = Object.freeze({
@@ -417,7 +417,7 @@ function generationConfig(p: GenerationParams, target: RenderTarget): Record<str
     if (p.responseFormat.type === "json_schema") config.responseJsonSchema = p.responseFormat.schema;
   }
   const thinking = p.thinking ?? p.anthropicEffort;
-  if (thinking !== undefined) config.thinkingConfig = googleThinkingConfig(thinking, target.upstreamModel);
+  set("thinkingConfig", thinking !== undefined ? googleThinkingConfig(thinking, target.upstreamModel) : defaultThinkingConfig(p.includeThoughts));
   // The client's own unmodelled generationConfig keys never override a rendered one.
   const native = p.passthrough?.family === FAMILY ? p.passthrough.params[GOOGLE_REQUEST.GENERATION_CONFIG] : undefined;
   return isRecord(native) ? { ...native, ...config } : config;
