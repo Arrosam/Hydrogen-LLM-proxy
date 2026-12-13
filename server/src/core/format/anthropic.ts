@@ -8,7 +8,9 @@ import {
   type ContentPart,
   type FileSource,
   type ImagePart,
+  type BoundPart,
   type Message,
+  type ReasoningPart,
   type StopReason,
   type Tool,
   type ToolChoice,
@@ -35,7 +37,7 @@ import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
 import type { PartReplay } from "../ir/producer";
-import { extractNativeFields } from "../context/protocols/anthropic";
+import { extractNativeFields, mergeNativeFields } from "../context/protocols/anthropic";
 import { WireRequest } from "./base";
 
 const GA_NATIVE_BLOCKS = new Set(["search_result", "tool_reference", "browser_state", "container_upload"]);
@@ -250,6 +252,29 @@ function documentSource(source: FileSource): unknown {
   }
 }
 
+/** A native block with the part's owned private fields put back (ARCH §2.4).
+ * A part without native replay renders exactly as its public structure. */
+function withNativeReplay(part: BoundPart, block: Record<string, unknown>): Record<string, unknown> {
+  const replay = part.binding?.replay;
+  return replay?.kind === "anthropic_native" ? mergeNativeFields(block, replay.fields) : block;
+}
+
+/**
+ * One reasoning part as upstream thinking (ARCH §5.1). Owned replay restores
+ * the native signature or redacted bytes; a part without replay (foreign after
+ * projection) is carried as unsigned thinking (O4). The pre-rewrite fields keep
+ * their old meaning until card C13 deletes them, including the PLAN F2 branch
+ * (foreign signed reasoning as visible text), which then disappears with them.
+ */
+function reasoningBlocks(p: ReasoningPart): unknown[] {
+  const replay = p.binding?.replay;
+  if (replay?.kind === "anthropic_redacted") return [{ type: "redacted_thinking", data: replay.data }];
+  if (replay?.kind === "anthropic_signature") return [{ type: "thinking", thinking: p.text, signature: replay.signature }];
+  if (p.signature && p.origin && p.origin !== "anthropic") return p.text ? [{ type: "text", text: p.text }] : [];
+  if (p.redacted) return [{ type: "redacted_thinking", data: p.signature ?? "" }];
+  return [{ type: "thinking", thinking: p.text, ...(p.signature ? { signature: p.signature } : {}) }];
+}
+
 function partsToBlocks(parts: ContentPart[]): unknown[] {
   const blocks: unknown[] = [];
   const cc = (part: { cacheControl?: unknown }): Record<string, unknown> =>
@@ -257,16 +282,10 @@ function partsToBlocks(parts: ContentPart[]): unknown[] {
   for (const p of parts) {
     switch (p.type) {
       case "text":
-        blocks.push({ type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}), ...cc(p) });
+        blocks.push(withNativeReplay(p, { type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}), ...cc(p) }));
         break;
       case "reasoning":
-        // Foreign opaque data cannot verify on this upstream. Keep readable text only.
-        if (p.signature && p.origin && p.origin !== "anthropic") {
-          if (p.text) blocks.push({ type: "text", text: p.text });
-          break;
-        }
-        if (p.redacted) blocks.push({ type: "redacted_thinking", data: p.signature ?? "" });
-        else blocks.push({ type: "thinking", thinking: p.text, ...(p.signature ? { signature: p.signature } : {}) });
+        blocks.push(...reasoningBlocks(p));
         break;
       case "image":
         blocks.push({ type: "image", source: imageSourceToBlock(p.source), ...cc(p) });
@@ -287,7 +306,7 @@ function partsToBlocks(parts: ContentPart[]): unknown[] {
         }
         break;
       case "opaque":
-        if (p.family === "anthropic") blocks.push(structuredClone(p.value));
+        if (p.family === "anthropic") blocks.push(withNativeReplay(p, structuredClone(p.value) as Record<string, unknown>));
         break; // another family's private part; nothing Anthropic can carry
       case "tool_use":
         blocks.push({ type: p.serverTool ? "server_tool_use" : "tool_use", id: p.id, name: p.name, input: p.input ?? {}, ...p.anthropic, ...cc(p) });
