@@ -4,7 +4,7 @@ import { AnthropicRequest, AnthropicResponse } from "../src/core/format/anthropi
 import {
   ANTHROPIC_REPLAY, ANTHROPIC_REPLAY_RULES, extractNativeFields, mergeNativeFields, normalizeAnthropicToolId,
 } from "../src/core/context/protocols/anthropic";
-import { collectStream, type StreamContext, type StreamEvent } from "../src/core/ir/stream";
+import { BlockAccumulator, collectStream, type StreamContext, type StreamEvent } from "../src/core/ir/stream";
 import type { ContentPart, ReasoningPart } from "../src/core/ir/content";
 import type { BlockBinding, PartReplay } from "../src/core/ir/producer";
 import type { CarrierRef, ClientReplaySealer } from "../src/core/envelope/types";
@@ -165,6 +165,32 @@ describe("C5 codec: upstream parse carries replay on block-closing events", () =
   });
 });
 
+describe("C5 codec: native private fields leave the public part", () => {
+  const body = { id: "m", model: "x", stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 }, content: [search()] };
+
+  it("moves allowlisted fields from the opaque part onto the content_part replay", () => {
+    const ev = [...AnthropicResponse.events(body)].find(e => e.type === "content_part") as Extract<StreamEvent, { type: "content_part" }>;
+    expect(JSON.stringify(ev.part)).not.toContain("ENC");
+    expect(ev.replay).toEqual({ kind: "anthropic_native", fields: { blockType: "web_search_tool_result", fields: { "content.0.encrypted_content": "ENC" } } });
+  });
+
+  it("unsealed client output and the upstream render restore them; sealed output never shows them", () => {
+    const parsed = AnthropicResponse.parse(body);
+    expect((parsed.renderSelf("m") as { content: unknown[] }).content).toEqual([search()]);
+    const upstream = new AnthropicRequest({ requestedService: "s", messages: [{ role: "assistant", content: parsed.content }], params: {}, stream: false })
+      .render({ upstreamModel: "x" }) as { messages: Array<{ content: unknown[] }> };
+    expect(upstream.messages[0]!.content).toEqual([search()]);
+    expect(JSON.stringify(parsed.renderSelf("m", { sealer: fakeSealer().sealer }))).not.toContain("ENC");
+  });
+
+  it("a foreign (unbound) opaque part reaches the upstream without private fields", () => {
+    const { binding: _pending, ...foreign } = AnthropicResponse.parse(body).content[0] as ContentPart & { binding?: unknown };
+    const upstream = new AnthropicRequest({ requestedService: "s", messages: [{ role: "assistant", content: [foreign as ContentPart] }], params: {}, stream: false })
+      .render({ upstreamModel: "x" });
+    expect(JSON.stringify(upstream)).not.toContain("ENC");
+  });
+});
+
 describe("C5 codec: upstream render from bindings", () => {
   const render = (content: ContentPart[]) => new AnthropicRequest({ requestedService: "s", messages: [{ role: "assistant", content }], params: {}, stream: false })
     .render({ upstreamModel: "claude-test" }) as { messages: Array<{ content: unknown[] }> };
@@ -288,20 +314,12 @@ describe("C5 codec: client stream with a sealer (state transitions)", () => {
     { type: "tool_stop", index: 3 },
     { type: "finish", stopReason, usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } },
   ];
-  /** A stand-in block source: binds each closing event at its canonical index. */
-  const blocks = () => ({
-    parts: new Map<number, ContentPart>(),
-    accept(ev: StreamEvent) {
-      if (ev.type === "reasoning_stop") return { part: { type: "reasoning", text: "", ...(ev.redacted ? { redacted: true } : {}) } as ContentPart, binding: bind(ev.index!) };
-      if (ev.type === "text_stop") return { part: { type: "text", text: "hi" } as ContentPart, binding: bind(ev.index) };
-      if (ev.type === "tool_stop") return { part: { type: "tool_use", id: "toolu_1", name: "f", input: {} } as ContentPart, binding: bind(ev.index) };
-      return undefined;
-    },
-  });
+  /** The shared accumulator, binding every block of one test generation. */
+  const blocks = () => new BlockAccumulator((ordinal, _part, replay) => bind(ordinal, replay));
 
   it("emits sealed values at block close, companions after text/tool, and the end before message_delta", async () => {
     const { sealer, finished } = fakeSealer();
-    const ctx = { model: "m", sealer, blocks: blocks() } as StreamContext;
+    const ctx: StreamContext = { model: "m", sealer, blocks: blocks() };
     const frames = await collectText(AnthropicResponse.serializeStream(from(stream("stop")), ctx));
     const text = JSON.stringify(frames);
     expect(text).not.toMatch(/RAWSIG|RAWRED/);

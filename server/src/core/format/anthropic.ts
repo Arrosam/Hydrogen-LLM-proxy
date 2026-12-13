@@ -1,10 +1,13 @@
 import { providerErrorEvent } from "../upstream/providerError";
 import { decodeReasoning, encodeReasoning } from "./reasoningBridge";
 import type { ParseOptions, RenderTarget } from "../ir/request";
-import { isEnvelopeValue } from "./forwardEnvelope";
+import { isEnvelopeValue } from "../envelope/recognize";
 import { Response, type RenderOptions } from "../ir/response";
 import {
+  CarrierRuns,
   normalizeMessages,
+  replayBinding,
+  withoutBinding,
   orderReasoningFirst,
   type ContentPart,
   type FileSource,
@@ -20,7 +23,7 @@ import {
 import { asEffortLevel, type GenerationParams, type ThinkingLevel } from "../ir/params";
 import { parseAnthropicVersion, validateAnthropicBody, type AnthropicVersion } from "./anthropicVersion";
 import { ANTHROPIC_EFFORTS, ThinkingPolicy } from "../ir/thinking";
-import { frameData, parseSSE, pruneTruncatedToolCalls, type StreamContext, type StreamEvent } from "../ir/stream";
+import { collectEvents, frameData, parseSSE, type BlockAccumulator, type BoundBlock, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
@@ -38,7 +41,7 @@ import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
 import { ANTHROPIC_REPLAY, extractNativeFields, mergeNativeFields } from "../context/protocols/anthropic";
-import type { BlockBinding, PartReplay } from "../ir/producer";
+import type { PartReplay } from "../ir/producer";
 import type { ClientReplaySealer } from "../envelope/types";
 import { WireRequest } from "./base";
 
@@ -147,7 +150,7 @@ function takeCarrier(b: Record<string, unknown>, parts: ContentPart[], carrier: 
   return true;
 }
 
-function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> = new Map(), response = false, carrier?: CarrierSink): ContentPart[] {
+function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> = new Map(), carrier?: CarrierSink): ContentPart[] {
   if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
   if (!Array.isArray(content)) return [];
   const parts: ContentPart[] = [];
@@ -157,7 +160,7 @@ function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> =
     const cc = b.cache_control != null ? { cacheControl: b.cache_control } : {};
     // Provider-native calls/results are protocol history, not local executor
     // declarations. Native provenance is never imported as Hydrogen authority.
-    if (GA_NATIVE_BLOCKS.has(String(b.type)) || response && (b.type === "server_tool_use" || String(b.type).endsWith("_tool_result"))) {
+    if (GA_NATIVE_BLOCKS.has(String(b.type))) {
       parts.push(nativeBlock(b)); continue;
     }
     const resultObject = String(b.type).endsWith("_tool_result") && b.content != null && !Array.isArray(b.content) && typeof b.content === "object";
@@ -489,18 +492,16 @@ export class AnthropicRequest extends WireRequest {
     // Server-tool uses and their results are separate messages, so pairing them
     // needs the whole request, not one message's block list.
     const pendingServerTools = new Map<string, ToolUsePart>();
-    // Carrier values are taken from assistant messages before normalization;
-    // `run` counts assistant wire messages (manager ruling 3).
-    let run = 0;
+    // Carrier values are taken from assistant messages before normalization.
+    const runs = new CarrierRuns(opts?.carriers);
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== "object") continue;
       const m = raw as Record<string, unknown>;
       if (m.role !== "assistant" && m.role !== "user" && m.role !== "system") throw new FormatConversionError("Unsupported Anthropic message role");
       const carrier: CarrierSink = m.role === "assistant"
-        ? ((assistantRun: number) => (value: string, directPart?: number) => {
-          opts?.carriers?.push({ run: assistantRun, value, ...(directPart !== undefined ? { directPart } : {}) });
-        })(run++) : ignoreCarrier;
-      messages.push({ role: m.role, content: blocksToParts(m.content, pendingServerTools, false, carrier), anthropic: true });
+        ? ((run: number) => (value: string, directPart?: number) => runs.add(run, value, directPart))(runs.open())
+        : ignoreCarrier;
+      messages.push({ role: m.role, content: blocksToParts(m.content, pendingServerTools, carrier), anthropic: true });
     }
     return new AnthropicRequest({
       anthropicVersion: contract,
@@ -651,9 +652,9 @@ function clientBlocks(p: ContentPart): unknown[] {
       if (p.redacted) return [{ type: "redacted_thinking", data: p.signature ?? "" }];
       return [{ type: "thinking", thinking: p.text, ...(p.signature ? { signature: p.origin && p.origin !== "anthropic" ? encodeReasoning(p) : p.signature } : {}) }];
     case "opaque":
-      return p.family === "anthropic" ? [structuredClone(p.value)] : [];
+      return p.family === "anthropic" ? [withNativeReplay(p, structuredClone(p.value) as Record<string, unknown>)] : [];
     case "text":
-      return [{ type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}) }];
+      return [withNativeReplay(p, { type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}) })];
     case "tool_use":
       return [p.serverTool
         ? { type: "server_tool_use", id: p.id, name: p.name, input: p.input ?? {}, caller: { type: "direct" } }
@@ -690,23 +691,16 @@ function publicCitation(citation: unknown): unknown {
   return (extractNativeFields({ type: ANTHROPIC_REPLAY.TEXT_BLOCK_TYPE, citations: [citation] }).value.citations as unknown[])[0];
 }
 
-// The shared block accumulator is C2's (manager ruling 3: `BlockAccumulator`
-// on `StreamContext.blocks`); these two shapes are what this serializer uses
-// of it until that type lands on the integration branch.
-interface BoundBlock { part: ContentPart; binding: BlockBinding }
-interface BlockSource { accept(ev: StreamEvent): BoundBlock | undefined }
-
-/** The generation's writer plus block source, or undefined: render unsealed. */
-function sealingOf(ctx: StreamContext): { sealer: ClientReplaySealer; blocks: BlockSource } | undefined {
-  const blocks = (ctx as StreamContext & { blocks?: BlockSource }).blocks;
-  return ctx.sealer && blocks ? { sealer: ctx.sealer, blocks } : undefined;
+/** The generation's writer plus the shared block accumulator (both set per
+ * generation by execution), or undefined: render unsealed, as before. */
+function sealingOf(ctx: StreamContext): { sealer: ClientReplaySealer; blocks: BlockAccumulator } | undefined {
+  return ctx.sealer && ctx.blocks ? { sealer: ctx.sealer, blocks: ctx.blocks } : undefined;
 }
 
-/** Ordinals the end record commits: a length stop retains no tool call (the
- * same keep/drop rule as the collected response). */
-function retainedOrdinals(sealed: readonly BoundBlock[], stopReason: StopReason): number[] {
-  const kept = new Set(pruneTruncatedToolCalls(sealed.map(block => block.part), stopReason));
-  return sealed.filter(block => kept.has(block.part)).map(block => block.binding.ordinal);
+/** An event's part with the event's replay attached as a pending binding, so
+ * the renderers restore what the parser moved off the public structure. */
+function withEventReplay(part: ContentPart, replay: PartReplay | undefined): ContentPart {
+  return replay && part.type !== "tool_result" ? { ...part, binding: replayBinding((part as BoundPart).binding, replay) } : part;
 }
 
 /** A carrier-only thinking block (ARCH §6.2 Messages companion). */
@@ -745,7 +739,7 @@ function sealedBlocks(p: ContentPart, values: readonly string[]): unknown[] {
     if (first === undefined) return redacted ? [] : [{ type: "thinking", thinking: p.text }];
     return [redacted ? { type: "redacted_thinking", data: first } : { type: "thinking", thinking: p.text, signature: first }, ...rest.map(companionBlock)];
   }
-  return [...clientBlocks(p), ...values.map(companionBlock)];
+  return [...clientBlocks(withoutBinding(p)), ...values.map(companionBlock)];
 }
 
 /** Buffered client content with every bound block sealed and the end record
@@ -785,6 +779,13 @@ function reasoningReplay(block: Record<string, unknown>): PartReplay | undefined
 function nativeReplay(block: Record<string, unknown>): PartReplay | undefined {
   const { native } = extractNativeFields(block);
   return native ? { kind: "anthropic_native", fields: native } : undefined;
+}
+
+/** A complete native block: public structure on the part, its allowlisted
+ * private fields only as the event's replay (never on a foreign upstream). */
+function nativePartEvent(index: number, block: Record<string, unknown>): StreamEvent {
+  const { value, native } = extractNativeFields(block);
+  return { type: "content_part", index, part: nativeBlock(value), ...(native ? { replay: { kind: "anthropic_native", fields: native } } : {}) };
 }
 
 /**
@@ -929,7 +930,7 @@ class AnthropicEventParser {
       if (block.type === "tool_use") {
         if (!state.hasDelta) yield { type: "tool_args_delta", index, delta: args };
         yield { type: "tool_stop", index };
-      } else yield { type: "content_part", index, part: nativeBlock(block) };
+      } else yield nativePartEvent(index, block);
     } else if (block.type === "text") {
       const replay = nativeReplay(block);
       yield { type: "text_stop", index, ...(replay ? { replay } : {}) };
@@ -940,7 +941,7 @@ class AnthropicEventParser {
       yield { type: "reasoning_stop", index, origin: legacy?.origin ?? "anthropic", id: legacy?.itemId,
         ...(typeof signature === "string" ? { signature: legacy?.signature ?? signature } : {}),
         ...(block.type === "redacted_thinking" ? { redacted: true } : {}), ...(replay ? { replay } : {}) };
-    } else yield { type: "content_part", index, part: nativeBlock(block) };
+    } else yield nativePartEvent(index, block);
   }
 
   /** EOF, including a stream with only metadata, never proves completion. */
@@ -954,21 +955,10 @@ class AnthropicEventParser {
 export class AnthropicResponse extends Response {
   readonly family = "anthropic" as const;
 
+  /** A buffered body goes through the same events and assembler as a stream
+   * (manager ruling 1), so both carry identical parts and pending replay. */
   static parse(body: Record<string, unknown>): AnthropicResponse {
-    const content = blocksToParts(body.content, new Map(), true);
-    const usage = (body.usage ?? {}) as Record<string, unknown>;
-    return new AnthropicResponse({
-      id: String(body.id ?? genId("msg")),
-      model: String(body.model ?? ""),
-      created: nowSeconds(),
-      content,
-      stopReason: stopReasonToStop(body.stop_reason as string | null),
-      anthropic: pickFields(body, RESPONSE_METADATA),
-      // This wire reports `input_tokens` EXCLUSIVE of both cache counters; the
-      // converter folds it back into the canonical inclusive prompt count
-      // (ir/usage.ts) exactly as the streamed path does.
-      usage: usageOf(usage),
-    });
+    return new AnthropicResponse(collectEvents(AnthropicResponse.events(body)).data);
   }
 
   /** `opts.thinkingFormat` names a Chat Completions field; this wire has one
@@ -1049,7 +1039,6 @@ export class AnthropicResponse extends Response {
     // Sealing needs both the generation's writer and the shared block
     // accumulator; without them this wire renders exactly as before.
     const seal = sealingOf(ctx);
-    const sealed: BoundBlock[] = [];
     const reasoning = new Map<number, ReasoningState>();
     let implicitReasoning: ReasoningState | undefined;
     const toolMap = new Map<number, number>();
@@ -1083,12 +1072,9 @@ export class AnthropicResponse extends Response {
         yield frame("content_block_stop", { index });
       }
     }
-    /** Seal one closed block; its values in transport order (none without sealing). */
-    const sealBlock = (bound: BoundBlock | undefined): readonly string[] => {
-      if (!seal || !bound) return [];
-      sealed.push(bound);
-      return seal.sealer.closeBlock(publicPart(bound.part), bound.binding);
-    };
+    /** Seal the blocks an event closed; their values in transport order. */
+    const sealBlock = (bound: readonly BoundBlock[]): readonly string[] =>
+      seal ? bound.flatMap(block => seal.sealer.closeBlock(publicPart(block.part), block.binding)) : [];
     function* closeSealedReasoning(state: ReasoningState, values: readonly string[]): Generator<string> {
       const [first, ...rest] = values;
       if (state.held) {
@@ -1117,7 +1103,7 @@ export class AnthropicResponse extends Response {
 
     for await (const ev of events) {
       assertStreamFamily(ev, "anthropic");
-      const bound = seal?.blocks.accept(ev);
+      const bound = seal ? seal.blocks.accept(ev) : [];
       if (ev.type === "start") {
         id = ev.id || id;
         anthropic = pickFields(ev.anthropic ?? {}, RESPONSE_METADATA);
@@ -1230,7 +1216,9 @@ export class AnthropicResponse extends Response {
         }
         case "content_part": {
           yield* closeImplicit();
-          for (const [offset, block] of partsToBlocks([seal ? publicPart(ev.part) : ev.part]).entries()) {
+          // Unsealed output keeps the pre-rewrite native block, private fields included.
+          const part = seal ? publicPart(ev.part) : withEventReplay(ev.part, ev.replay);
+          for (const [offset, block] of partsToBlocks([part]).entries()) {
             const index = allocate(offset === 0 ? ev.index : undefined);
             yield frame("content_block_start", { index, content_block: block });
             yield frame("content_block_stop", { index });
@@ -1264,8 +1252,13 @@ export class AnthropicResponse extends Response {
           for (const state of reasoning.values()) yield* closeReasoning(state);
           for (const index of [...textIndexes.values(), ...toolMap.values(), ...serverToolIndexes.values()]) yield frame("content_block_stop", { index });
           reasoning.clear(); textIndexes.clear(); toolMap.clear(); serverToolIndexes.clear();
-          // The end record commits only the retained, finalized blocks (§6.3).
-          if (seal && sealed.length) yield* companions(seal.sealer.finish(retainedOrdinals(sealed, ev.stopReason)));
+          if (seal) {
+            // Blocks the finish closed get their records as companions; the end
+            // record commits only the retained, finalized blocks (§6.3).
+            yield* companions(sealBlock(bound));
+            const retained = seal.blocks.retainedOrdinals();
+            if (retained.length) yield* companions(seal.sealer.finish(retained));
+          }
           if (ev.usage) usage = ev.usage;
           anthropic = { ...anthropic, ...pickFields(ev.anthropic ?? {}, RESPONSE_METADATA) };
           yield frame("message_delta", { delta: { ...anthropic,
