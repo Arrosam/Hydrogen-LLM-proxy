@@ -1,6 +1,7 @@
 import type { Family } from "../format/family";
 import type { ContentPart, ReasoningPart } from "./content";
 import type { StreamEvent } from "./stream";
+import type { PartReplay } from "./producer";
 import type { ThinkingFormat } from "./thinkingFormat";
 
 /** Safe, content-free configuration error. Never substitute `original`: a
@@ -19,16 +20,22 @@ function isLossy(format: ThinkingFormat): boolean {
   return format === "none" || format === "think_tags";
 }
 
-type ReplayMetadata = Pick<ReasoningPart, "origin" | "signature" | "redacted"> & { itemId?: string };
+type ReplayMetadata = Pick<ReasoningPart, "origin" | "signature" | "redacted" | "binding"> & { itemId?: string; replay?: PartReplay };
+
+/** Upstream protocols whose thinking must go back even unsigned. */
+export const REPLAY_REQUIRED_PROTOCOLS: readonly Family[] = Object.freeze(["anthropic", "openai_responses"]);
 
 /** Anthropic-compatible providers can require even unsigned thinking on later
  * ordinary turns (not only tool continuations). Responses ids/encrypted data
- * likewise belong to the replay item, not its display text. Family is a fallback
- * for canonical deltas/older executors without per-block provenance; explicit
- * Chat provenance keeps ordinary textual Chat thinking eligible for shaping. */
+ * likewise belong to the replay item, not its display text. Any native replay
+ * (signature, redacted bytes, item, Gemini signature, Chat details) on the
+ * block or its binding requires it too (ARCH §2.4). The bound producer's
+ * protocol, then the family, is a fallback for canonical deltas/older executors
+ * without per-block provenance; explicit Chat provenance keeps ordinary textual
+ * Chat thinking eligible for shaping. The pre-rewrite fields coexist until C13. */
 function requiresReplay(part: ReplayMetadata, upstreamFamily: Family): boolean {
-  const origin = part.origin ?? upstreamFamily;
-  return origin === "anthropic" || origin === "openai_responses" ||
+  const origin = part.origin ?? part.binding?.source.protocol ?? upstreamFamily;
+  return REPLAY_REQUIRED_PROTOCOLS.includes(origin) || part.replay !== undefined || part.binding?.replay !== undefined ||
     part.signature !== undefined || part.redacted === true || part.itemId !== undefined;
 }
 
@@ -46,7 +53,10 @@ export function thinkingReplayError(
 
 /** Fail as soon as a replay-bearing block appears, before dropping it, inlining
  * its text, or delivering the following tool call. No stream buffering: origin
- * and family identify native blocks before their trailing signatures arrive.
+ * and family identify native blocks before their trailing signatures arrive;
+ * replay on either boundary (redacted bytes up front, late signatures at stop)
+ * fails at that boundary. Replay on a non-reasoning block never fails: those
+ * signatures are kept regardless of display policy (ARCH §6.4).
  * Throwing also closes the upstream iterator, rather than draining a potentially
  * unbounded response after the client can no longer use it. */
 export async function* requireThinkingReplay(

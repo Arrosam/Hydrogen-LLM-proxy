@@ -1,5 +1,6 @@
 import type { Family } from "./params";
-import { reasoningOf, textOf, toolCallsOf, type ContentPart } from "./content";
+import { reasoningOf, stampGeneration, textOf, toolCallsOf, type ContentPart } from "./content";
+import type { AssistantSource } from "./producer";
 import type { Usage } from "./usage";
 import { fabricateStream, type ResponseData, type StreamContext } from "./stream";
 import { applyThinkingFormat, type ThinkingFormat } from "./thinkingFormat";
@@ -83,6 +84,16 @@ export abstract class Response implements ResponseData {
   /** Tool calls as name + JSON-stringified arguments. */
   toolCalls(): Array<{ id: string; name: string; args: string }> {
     return toolCallsOf(this.content);
+  }
+
+  /**
+   * A copy whose upstream-produced parts are bound to the generation that
+   * actually produced them (ARCH §4.1 step 4): `source` is the resolved
+   * attempt, `turn` its random generation id. Execution stamps each
+   * generation exactly once; already bound parts are never restamped.
+   */
+  withSource(source: AssistantSource, turn: string): this {
+    return new (this.constructor as new (d: ResponseData) => this)({ ...this.data(), content: stampGeneration(this.content, source, turn) });
   }
 
   /** A copy with reasoning parts removed (honors a "disabled" thinking level even

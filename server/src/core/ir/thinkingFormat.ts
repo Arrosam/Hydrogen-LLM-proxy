@@ -1,5 +1,5 @@
-import type { ContentPart, StopReason, TextPart } from "./content";
-import { withoutReasoning, type StreamEvent } from "./stream";
+import { isRedactedReasoning, withoutBinding, type ContentPart, type StopReason, type TextPart } from "./content";
+import { isRedactedEvent, withoutReasoning, type StreamEvent } from "./stream";
 import { UpstreamStreamError } from "./toolArguments";
 import { ThinkingQuotes, type ThinkingQuoteKind } from "./thinkingQuotes";
 
@@ -312,7 +312,9 @@ export function decodeThinking(content: ContentPart[], parser?: ThinkingParser, 
       if (thought.length) out.push({ type: "reasoning", text: thought.join("") });
       thought = [];
     } else if (ev.type === "text_delta") {
-      out.push(source ? (source.text === ev.text ? source : { ...source, text: ev.text }) : { type: "text", text: ev.text });
+      // Decoding that changes a text part changes its meaning: its binding
+      // (e.g. a signature over the whole text) no longer applies (ARCH §2.3).
+      out.push(source ? (source.text === ev.text ? source : withoutBinding({ ...source, text: ev.text })) : { type: "text", text: ev.text });
     }
   };
   for (const part of content) {
@@ -400,7 +402,7 @@ function inlineThinkTags(content: ContentPart[]): ContentPart[] {
   let pending: string[] = [];
   for (const part of content) {
     if (part.type === "reasoning") {
-      if (!part.redacted && part.text) pending.push(`${OPEN_TAG}\n${part.text}\n${CLOSE_TAG}\n\n`);
+      if (!isRedactedReasoning(part) && part.text) pending.push(`${OPEN_TAG}\n${part.text}\n${CLOSE_TAG}\n\n`);
       continue;
     }
     if (pending.length) {
@@ -433,7 +435,7 @@ async function* inlineThinkTagsStream(events: AsyncGenerator<StreamEvent>): Asyn
     if (ev.type === "start" || ev.type === "usage") { yield ev; continue; }
     if (ev.type === "reasoning_start") {
       if (open) { yield close(); open = false; }
-      redacted = ev.redacted === true;
+      redacted = isRedactedEvent(ev);
       continue;
     }
     if (ev.type === "reasoning_delta") {
