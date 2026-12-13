@@ -1,5 +1,32 @@
 import type { Family } from "../format/family";
+import { STREAM_FRAMING, type StreamFraming } from "../format/registry";
 import type { AttemptFailure } from "../../execution/steps";
+
+/** Google client error envelopes and stream frames (ARCH §5.4, §7). */
+export const GOOGLE_CLIENT_ERRORS = Object.freeze({
+  FAMILY: "google_generative_ai" as Family,
+  /** HTTP status -> google.rpc status name of the client envelope. */
+  STATUS_NAMES: Object.freeze({
+    400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 409: "ABORTED",
+    429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 500: "INTERNAL", 501: "UNIMPLEMENTED", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED",
+  }) as Readonly<Record<number, string>>,
+  /** Unlisted statuses: a client error is an invalid argument, a server error internal. */
+  CLIENT_FALLBACK: "INVALID_ARGUMENT",
+  SERVER_FALLBACK: "INTERNAL",
+  SERVER_ERROR_MIN: 500,
+  /** JSON-array stream syntax: the error is the final element, then the close. */
+  ARRAY_OPEN: "[",
+  ARRAY_SEPARATOR: ",\n",
+  ARRAY_CLOSE: "]",
+  /** JSON-array keep-alive: whitespace between elements, skipped by every parser. */
+  ARRAY_PING: "\n",
+});
+
+/** The google.rpc status name of an HTTP status. */
+function googleStatusName(status: number): string {
+  const g = GOOGLE_CLIENT_ERRORS;
+  return g.STATUS_NAMES[status] ?? (status >= g.SERVER_ERROR_MIN ? g.SERVER_FALLBACK : g.CLIENT_FALLBACK);
+}
 
 /** HTTP status a failed run maps to: the upstream's 4xx/5xx, else 502. */
 export function failureStatus(f: AttemptFailure): number {
@@ -46,6 +73,8 @@ export function buildErrorBody(family: Family, status: number, message: string):
   if (family === "anthropic") {
     return { type: "error", error: { type: anthropicErrorType(status), message } };
   }
+  // Google's envelope carries only the numeric code, message and status name.
+  if (family === GOOGLE_CLIENT_ERRORS.FAMILY) return { error: { code: status, message, status: googleStatusName(status) } };
   return { error: { message, type: openaiErrorType(status), code: null, param: null } };
 }
 
@@ -57,19 +86,36 @@ export function buildErrorBody(family: Family, status: number, message: string):
  * [DONE] / message_stop follows it, so a failed run can never be mistaken for
  * a completed answer.
  */
-export function buildErrorFrame(family: Family, status: number, message: string): string {
-  const body = JSON.stringify(buildErrorBody(family, status, message));
-  if (family === "anthropic" || family === "openai_responses") return `event: error\ndata: ${body}\n\n`;
-  return `data: ${body}\n\n`;
+export function buildErrorFrame(family: Family, status: number, message: string, framing: StreamFraming = STREAM_FRAMING.SSE,
+  opened = false): string {
+  return errorFrame(family, buildErrorBody(family, status, message), framing, opened);
+}
+
+/**
+ * An error body as the terminal in-stream frame. SSE: an `error` event
+ * (Anthropic, Responses) or a bare `data:` frame. Google's JSON-array stream:
+ * the error is the final array element followed by the close; `opened` says
+ * whether the array's `[` is already on the wire.
+ */
+export function errorFrame(family: Family, body: Record<string, unknown>, framing: StreamFraming = STREAM_FRAMING.SSE,
+  opened = false): string {
+  const json = JSON.stringify(body);
+  if (framing === STREAM_FRAMING.JSON_ARRAY) {
+    const g = GOOGLE_CLIENT_ERRORS;
+    return (opened ? g.ARRAY_SEPARATOR : g.ARRAY_OPEN) + json + g.ARRAY_CLOSE;
+  }
+  if (family === "anthropic" || family === "openai_responses") return `event: error\ndata: ${json}\n\n`;
+  return `data: ${json}\n\n`;
 }
 
 /**
  * A keep-alive frame that conforming clients ignore. Anthropic's wire protocol
  * has a first-class ping event (its API emits them routinely); the OpenAI
- * protocols have none, so those get an SSE comment line, which the spec
- * requires parsers to skip.
+ * and Google SSE streams have none, so those get an SSE comment line, which
+ * the spec requires parsers to skip. Google's JSON-array stream gets whitespace.
  */
-export function pingFrame(family: Family): string {
+export function pingFrame(family: Family, framing: StreamFraming = STREAM_FRAMING.SSE): string {
+  if (framing === STREAM_FRAMING.JSON_ARRAY) return GOOGLE_CLIENT_ERRORS.ARRAY_PING;
   if (family === "anthropic") return `event: ping\ndata: {"type":"ping"}\n\n`;
   return `: ping\n\n`;
 }

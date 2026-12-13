@@ -6,6 +6,8 @@ import { buildResponse, parseResponse, parseStream } from "../format/registry";
 import { collectStream, pruneTruncatedToolCalls } from "../ir/stream";
 import { decodeThinking, decodeThinkingStream } from "../ir/thinkingFormat";
 import { UpstreamStreamError } from "../ir/toolArguments";
+import type { Family } from "../ir/params";
+import { GoogleResponseError } from "../format/google/errors";
 import type { SendTarget, Transport } from "./transport";
 import type { RelayResult, SendResult } from "./outcome";
 
@@ -29,6 +31,16 @@ import type { RelayResult, SendResult } from "./outcome";
 function urlFor(target: SendTarget, streaming: boolean): string {
   return target.urls ? (streaming ? target.urls.stream : target.urls.buffered) : target.url;
 }
+
+/** Whether a 2xx JSON body has the response envelope of its family: one
+ * check per protocol (a Google blocked prompt has `promptFeedback` and no
+ * candidates, ARCH §5.4). */
+const RESPONSE_ENVELOPE: Readonly<Record<Family, (body: Record<string, unknown>) => boolean>> = Object.freeze({
+  openai_completion: body => Array.isArray(body.choices) && body.choices.length > 0,
+  anthropic: body => Array.isArray(body.content),
+  openai_responses: body => Array.isArray(body.output),
+  google_generative_ai: body => Array.isArray(body.candidates) || body.promptFeedback != null,
+});
 
 async function drainError(body: AsyncIterable<Buffer | string>): Promise<unknown> {
   let text = "";
@@ -81,11 +93,14 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
       const failure = providerFailure(body.error ?? { message: "upstream response did not complete" });
       return { ok: false, kind: "http", ...failure, body, sentBody };
     }
-    const hasEnvelope = req.family === "openai_completion" ? Array.isArray(body.choices) && body.choices.length > 0
-      : req.family === "anthropic" ? Array.isArray(body.content)
-      : Array.isArray(body.output);
-    if (!hasEnvelope) return { ok: false, status: 502, kind: "http", message: `upstream returned invalid ${req.family} response`, body, sentBody };
-    let response = parseResponse(req.family, body);
+    if (!RESPONSE_ENVELOPE[req.family](body)) return { ok: false, status: 502, kind: "http", message: `upstream returned invalid ${req.family} response`, body, sentBody };
+    let response;
+    try { response = parseResponse(req.family, body); }
+    catch (error) {
+      // A Google body that failed in-body (a failing finishReason) carries its classified failure.
+      if (!(error instanceof GoogleResponseError)) throw error;
+      return { ok: false, kind: "http", ...error.failure, body, sentBody };
+    }
     try {
       const content = decodeThinking(response.content, target.thinkingParser, response.stopReason);
       const decoding = target.thinkingParser && target.thinkingParser.mode !== "off";

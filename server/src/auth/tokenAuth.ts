@@ -3,15 +3,40 @@ import type { Family } from "../core/format/family";
 import { buildErrorBody } from "../core/proxy/errors";
 import type { TokenRepo } from "../persistence/tokenRepo";
 
-/** Extract a presented API key from either OpenAI or Anthropic style headers. */
-export function extractPresentedToken(req: FastifyRequest): string | null {
+/** Google client credentials (ARCH §8.2): a header on every route, the query
+ * parameter only on the Google routes. */
+export const GOOGLE_CLIENT_KEY = Object.freeze({
+  HEADER: "x-goog-api-key",
+  QUERY_PARAM: "key",
+  FAMILY: "google_generative_ai" as Family,
+});
+
+/** The `?key=` value of a request; a repeated or empty parameter is no key. */
+function queryKey(req: FastifyRequest): string | null {
+  const value = (req.query as Record<string, unknown> | undefined)?.[GOOGLE_CLIENT_KEY.QUERY_PARAM];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** Whether a request presents a Google-style credential (header or `?key=`). */
+export function presentsGoogleKey(req: FastifyRequest): boolean {
+  return req.headers[GOOGLE_CLIENT_KEY.HEADER] != null || queryKey(req) != null;
+}
+
+/**
+ * Extract a presented API key: `Authorization: Bearer` -> `x-api-key` ->
+ * `x-goog-api-key` -> `?key=` (Google routes only, `family` google). A
+ * header always beats the query. Every form binds to the same token row.
+ */
+export function extractPresentedToken(req: FastifyRequest, family?: Family): string | null {
   const auth = req.headers["authorization"];
   if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
     return auth.slice(7).trim();
   }
   const xApiKey = req.headers["x-api-key"];
   if (typeof xApiKey === "string" && xApiKey) return xApiKey.trim();
-  return null;
+  const googleKey = req.headers[GOOGLE_CLIENT_KEY.HEADER];
+  if (typeof googleKey === "string" && googleKey.trim()) return googleKey.trim();
+  return family === GOOGLE_CLIENT_KEY.FAMILY ? queryKey(req) : null;
 }
 
 /**
@@ -24,7 +49,7 @@ export function requireClientToken(tokens: TokenRepo, family: Family, enforceQuo
   return async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const fail = (status: number, message: string) => reply.code(status).send(buildErrorBody(family, status, message));
 
-    const presented = extractPresentedToken(req);
+    const presented = extractPresentedToken(req, family);
     if (!presented) return void (await fail(401, "Missing API key."));
 
     const token = tokens.authenticate(presented);

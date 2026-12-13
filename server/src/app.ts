@@ -1,4 +1,4 @@
-import { bestEffortLogger } from "./observability/requestLogger";
+import { bestEffortLogger, redactQuery } from "./observability/requestLogger";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyCookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
@@ -12,6 +12,7 @@ import type { Container } from "./composition/container";
 import { adminRoutes } from "./transport/adminRoutes";
 import { ProxyController, proxyReplay } from "./transport/proxyController";
 import { ResponsesController } from "./transport/responsesController";
+import { GoogleController } from "./transport/googleController";
 import { MediaController } from "./transport/mediaController";
 import { toolDiscoveryRoutes } from "./transport/toolDiscoveryRoutes";
 
@@ -20,6 +21,26 @@ const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB (allow image payloads)
  * Fastify's default is 0 (unbounded), which lets a trickled body hold its
  * buffer forever. It bounds the REQUEST only: long responses are unaffected. */
 const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Fastify's default request log fields, with every credential query value
+ * (the Google `?key=`, ARCH §8.2) masked before the URL is logged. */
+export function serializeRequest(req: FastifyRequest): Record<string, unknown> {
+  const [path, query] = splitUrl(req.url);
+  return {
+    method: req.method,
+    url: query === null ? path : `${path}?${redactQuery(query) ?? ""}`,
+    version: req.headers?.["accept-version"],
+    host: req.host,
+    remoteAddress: req.ip,
+    remotePort: req.socket?.remotePort,
+  };
+}
+
+/** A URL's path and its raw query (null without a `?`). */
+function splitUrl(url: string): [string, string | null] {
+  const at = url.indexOf("?");
+  return at < 0 ? [url, null] : [url.slice(0, at), url.slice(at + 1)];
+}
 
 export async function buildApp(c: Container): Promise<FastifyInstance> {
   const cfg = c.config;
@@ -33,7 +54,7 @@ export async function buildApp(c: Container): Promise<FastifyInstance> {
     trustProxy: typeof cfg.trustProxy === "number"
       ? (_address: string, hop: number) => hop < (cfg.trustProxy as number)
       : cfg.trustProxy,
-    logger: { level: cfg.isProduction ? "info" : "debug" },
+    logger: { level: cfg.isProduction ? "info" : "debug", serializers: { req: serializeRequest } },
     // Fuzzy endpoint adapter: forgive doubled slashes, a missing /v1, or a
     // bare base URL by rewriting onto the canonical route before routing.
     rewriteUrl(req) {
@@ -114,7 +135,7 @@ export async function buildApp(c: Container): Promise<FastifyInstance> {
   };
   const responses = new ResponsesController(proxyDeps, c.responses, c.hostedTools);
   responses.register(app);
-  new ProxyController(proxyDeps, responses).register(app);
+  new ProxyController(proxyDeps, responses, [new GoogleController(proxyDeps)]).register(app);
   new MediaController({ ...proxyDeps, providers: c.providers }).register(app);
 
   await app.register(scoped => toolDiscoveryRoutes(scoped, {

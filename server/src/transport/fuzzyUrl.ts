@@ -57,6 +57,21 @@ const SUFFIXES: Array<[string, string]> = [
   ["/models", "/v1/models"],
 ];
 
+/** Google Gemini routes (ARCH §8.1): `/v1beta` is the main family, `/v1` an
+ * alias; a model action keeps its version, or gets `/v1beta` when missing. */
+const GOOGLE_ROUTES = Object.freeze({
+  MAIN_PREFIX: "/v1beta",
+  /** Any prefix, an optional version, then `/models/{service}:{action}`. */
+  ACTION: /^.*?(\/v1beta|\/v1)?(\/models\/[^/]+:(?:generateContent|streamGenerateContent|countTokens))$/,
+});
+
+/** The canonical Google route of a path, or null when it is not one. */
+function googleRoute(path: string): string | null {
+  if (path === GOOGLE_ROUTES.MAIN_PREFIX || path.startsWith(GOOGLE_ROUTES.MAIN_PREFIX + "/")) return path;
+  const action = GOOGLE_ROUTES.ACTION.exec(path);
+  return action ? (action[1] ?? GOOGLE_ROUTES.MAIN_PREFIX) + action[2] : null;
+}
+
 function speaksAnthropic(headers: Record<string, string | string[] | undefined>): boolean {
   return headers["anthropic-version"] != null || headers["x-api-key"] != null;
 }
@@ -84,6 +99,8 @@ export function fuzzyRewriteUrl(
     return url;
   }
   if (KNOWN.has(path) || path.startsWith("/v1/videos/")) return path + query;
+  const google = googleRoute(path);
+  if (google) return google + query;
 
   // Bare base URL: the endpoint was left off entirely. Only a POST carries
   // enough intent to route; sniff the wire family from the headers.
