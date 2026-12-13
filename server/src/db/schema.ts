@@ -6,6 +6,7 @@ import type { EncryptedBlob } from "../security/crypto";
 import { ANTHROPIC_VERSIONS } from "../core/format/anthropicVersion";
 import { FAMILIES } from "../core/ir/params";
 import type { ProviderEndpointConfig } from "../core/upstream/endpoints";
+import type { ReplayPolicy } from "../core/context/policy";
 
 /** Epoch-millis timestamp column defaulting to "now" at the DB level. */
 const createdAt = () =>
@@ -89,6 +90,10 @@ export const providers = sqliteTable(
      * so removing a proxy degrades to a direct connection rather than
      * orphaning the provider. */
     proxyId: integer("proxy_id").references(() => proxies.id, { onDelete: "set null" }),
+    /** Stored partial replay policy over DEFAULT_REPLAY_POLICY (ARCH §4.4).
+     * Null = every default ("carry" foreign thinking). Written by the admin API
+     * (with the D1 preset at creation) and once by the preset migration. */
+    replayPolicy: text("replay_policy", { mode: "json" }).$type<Partial<ReplayPolicy>>(),
     enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
     createdAt: createdAt(),
   },

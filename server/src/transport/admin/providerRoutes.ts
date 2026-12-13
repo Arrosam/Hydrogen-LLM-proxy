@@ -6,6 +6,8 @@ import type { Container } from "../../composition/container";
 import { FAMILIES } from "../../core/ir/params";
 import { ANTHROPIC_VERSIONS } from "../../core/format/anthropicVersion";
 import { idParam, parse } from "../../util/validate";
+import { CHAT_REASONING_FIELDS, FOREIGN_THINKING_MODES, presetReplayPolicy, type ReplayPolicy } from "../../core/context/policy";
+import { providerEndpoints } from "../../core/upstream/endpoints";
 
 // --- providers --------------------------------------------------------------
 
@@ -29,6 +31,27 @@ const AltEndpointsSchema = z.array(z.object({
   baseUrl: BaseUrlSchema,
   anthropicVersion: AnthropicVersionSchema,
 })).max(4).nullable().optional();
+/** Partial replay policy (ARCH §4.4); omitted keys take the defaults, null clears it. */
+const ReplayPolicySchema = z.object({
+  foreignThinking: z.enum(FOREIGN_THINKING_MODES).optional(),
+  chatReasoningField: z.enum(CHAT_REASONING_FIELDS).optional(),
+  googleDummySignature: z.boolean().optional(),
+}).strict().nullable().optional();
+
+/**
+ * The policy a new provider stores: the D1 preset for its URLs under the
+ * operator's explicit values (an explicit value always wins), or null when
+ * neither sets anything. Same rule as the one-time migration (ARCH §4.4).
+ */
+function creationReplayPolicy(
+  input: { type: z.infer<typeof TypeSchema>; baseUrl: string; altEndpoints?: z.infer<typeof AltEndpointsSchema> },
+  explicit: Partial<ReplayPolicy> | null | undefined,
+): Partial<ReplayPolicy> | null {
+  const urls = providerEndpoints(input).map((e) => e.baseUrl);
+  const policy = { ...presetReplayPolicy(urls), ...explicit };
+  return Object.keys(policy).length ? policy : null;
+}
+
 const ProviderCreate = z.object({
   name: z.string().min(1).max(120),
   type: TypeSchema,
@@ -40,6 +63,7 @@ const ProviderCreate = z.object({
   maxOutputTokens: z.number().int().positive().nullable().optional(),
   /** Route this provider's upstream traffic through a saved proxy. null = direct. */
   proxyId: z.number().int().positive().nullable().optional(),
+  replayPolicy: ReplayPolicySchema,
   enabled: z.boolean().optional(),
   availableModels: AvailableModelsSchema,
 });
@@ -54,6 +78,7 @@ const ProviderUpdate = z.object({
   maxOutputTokens: z.number().int().positive().nullable().optional(),
   /** Route this provider's upstream traffic through a saved proxy. null = direct. */
   proxyId: z.number().int().positive().nullable().optional(),
+  replayPolicy: ReplayPolicySchema,
   enabled: z.boolean().optional(),
   availableModels: AvailableModelsSchema,
 });
@@ -92,8 +117,8 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
     if (!requireAdmin(req, reply, "create providers")) return reply;
     const parsed = parse(ProviderCreate, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
-    const { availableModels, ...input } = parsed.data;
-    const provider = c.providers.create(input);
+    const { availableModels, replayPolicy, ...input } = parsed.data;
+    const provider = c.providers.create({ ...input, replayPolicy: creationReplayPolicy(input, replayPolicy) });
     if (availableModels) c.providerModels.replaceForProvider(provider.id, availableModels);
     return reply.code(201).send({ provider: c.providers.toPublic(provider, true) });
   });

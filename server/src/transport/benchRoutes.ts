@@ -6,6 +6,7 @@ import { parse } from "../util/validate";
 import type { Container } from "../composition/container";
 import { buildRequest, parseRequest, serializeStream } from "../core/format/registry";
 import type { Family } from "../core/format/family";
+import { FAMILIES } from "../core/ir/params";
 import { FormatConversionError } from "../core/format/errors";
 import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import type { SendResult } from "../core/upstream/outcome";
@@ -63,7 +64,7 @@ import { withJsonHeartbeat } from "./jsonKeepalive";
  * model work".
  */
 
-const FamilySchema = z.enum(["openai_completion", "anthropic", "openai_responses"]);
+const FamilySchema = z.enum(FAMILIES);
 
 const TargetSchema = z.discriminatedUnion("kind", [
   /** A saved Model Service or Micro Agent, run exactly as production runs it. */
@@ -402,7 +403,8 @@ async function runChat(
     sent = await egress.send(c.transport, {
       upstreamModel: t.upstreamModel,
       anthropicVersion: t.anthropicVersion,
-      url: t.url,
+      url: t.urls.buffered,
+      urls: t.urls,
       headers: t.headers,
       providerMaxOutputTokens: t.providerMaxOutputTokens,
       timeoutMs: timeoutMs ?? 300_000,
@@ -426,7 +428,7 @@ async function runChat(
     };
   }
   return {
-    result: { ok: true, value: { response: sent.response, served: served(t, t.url), upstreamRequest: sent.sentBody } },
+    result: { ok: true, value: { response: sent.response, served: served(t, t.urls.buffered), upstreamRequest: sent.sentBody } },
     attemptPath: [rawAttempt(target, 200, latencyMs, "ok")],
   };
 }
@@ -516,7 +518,9 @@ async function runChatStream(
     const relayed = await egress.relay(c.transport, {
       upstreamModel: t.upstreamModel,
       anthropicVersion: t.anthropicVersion,
-      url: t.url,
+      // A streamed run must reach the stream URL (Google's differs, ARCH §5.4).
+      url: t.urls.stream,
+      urls: t.urls,
       headers: t.headers,
       providerMaxOutputTokens: t.providerMaxOutputTokens,
       timeoutMs: timeoutMs ?? 300_000,
@@ -528,7 +532,7 @@ async function runChatStream(
         status: relayed.status,
         message: extractUpstreamMessage(relayed.body) ?? relayed.message,
         latencyMs: Date.now() - started,
-        served: served(t, t.url),
+        served: served(t, t.urls.stream),
         upstreamRequest: relayed.sentBody,
         attemptPath: [rawAttempt(target, relayed.status, Date.now() - started, relayed.kind, relayed.message, relayed.body)],
       });
@@ -547,7 +551,7 @@ async function runChatStream(
       status,
       ...(streamError ? { message: streamError } : {}),
       latencyMs: Date.now() - started,
-      served: served(t, t.url),
+      served: served(t, t.urls.stream),
       upstreamRequest: relayed.sentBody,
       usage: acc.usage,
       attemptPath: [rawAttempt(target, status, Date.now() - started, streamError ? "error" : "ok", streamError)],

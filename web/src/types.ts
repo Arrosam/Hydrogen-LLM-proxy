@@ -1,10 +1,11 @@
 import type { AnthropicVersion } from "../../server/src/core/format/anthropicVersion";
-export type { AnthropicVersion };
+import type { Family } from "../../server/src/core/ir/params";
+import type { ReplayPolicy } from "../../server/src/core/context/policy";
+export type { AnthropicVersion, Family, ReplayPolicy };
 
 export type Role = "admin" | "manager";
-/** A wire format. Same three the server calls a Family. */
-export type Family = "openai_completion" | "anthropic" | "openai_responses";
-export type ProviderType = "openai_completion" | "openai_responses" | "anthropic";
+/** A provider's type is its wire format (the server's Family). */
+export type ProviderType = Family;
 
 export interface User {
   id: number;
@@ -33,6 +34,8 @@ export interface Provider extends ProviderEndpoint {
   altEndpoints?: ProviderEndpoint[] | null;
   /** Egress proxy this provider's upstream traffic is routed through. */
   proxyId?: number | null;
+  /** Stored partial replay policy; null = defaults (server ARCH §4.4). */
+  replayPolicy?: Partial<ReplayPolicy> | null;
 }
 
 /**

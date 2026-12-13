@@ -1,6 +1,7 @@
 import { familyForProviderType, type ProviderType } from "../format/family";
 import { DEFAULT_ANTHROPIC_VERSION, parseAnthropicVersion, type AnthropicVersion } from "../format/anthropicVersion";
 import type { EgressProxy } from "./egress/types";
+import type { UpstreamUrls } from "./transport";
 
 /** Operator-owned wire configuration for a primary or alternate endpoint. */
 export interface ProviderEndpointConfig {
@@ -57,8 +58,42 @@ export function providerEndpoints(p: ProviderEndpointConfig & {
  * Both OpenAI provider types can route these passthroughs; Anthropic cannot.
  */
 export function servesOpenAiMedia(t: ProviderType): boolean {
-  return familyForProviderType(t) !== "anthropic";
+  return OPENAI_MEDIA_FAMILIES.includes(familyForProviderType(t));
 }
+
+/** Families whose endpoints serve the OpenAI media/passthrough surface. */
+const OPENAI_MEDIA_FAMILIES: readonly ProviderType[] = ["openai_completion", "openai_responses"];
+
+/** Google Gemini API wire constants (ARCH §5.4). */
+export const GOOGLE_API = Object.freeze({
+  /** Default base URL of the Gemini API (`v1beta` REST family). */
+  DEFAULT_BASE_URL: "https://generativelanguage.googleapis.com/v1beta",
+  MODELS_PATH: "/models",
+  BUFFERED_ACTION: ":generateContent",
+  STREAM_ACTION: ":streamGenerateContent",
+  /** Query that selects SSE framing for the stream action. */
+  STREAM_QUERY: Object.freeze({ alt: "sse" }),
+  /** Upstream API-key header; the key never goes into the `?key=` query. */
+  AUTH_HEADER: "x-goog-api-key",
+  /** Discovery page size and pagination fields. */
+  LIST_QUERY: Object.freeze({ pageSize: "1000" }),
+  PAGE_TOKEN_PARAM: "pageToken",
+  NEXT_PAGE_TOKEN_FIELD: "nextPageToken",
+});
+
+/** Chat-endpoint path appended to the base URL, for families whose URL does
+ * not depend on the model (Google is built per model in {@link chatUrls}). */
+const CHAT_PATHS: Readonly<Partial<Record<ProviderType, string>>> = Object.freeze({
+  anthropic: "/v1/messages",
+  openai_completion: "/chat/completions",
+  openai_responses: "/responses",
+});
+
+/** Models-list path per family; every other family uses `/models`. */
+const MODELS_PATHS: Readonly<Partial<Record<ProviderType, string>>> = Object.freeze({
+  anthropic: "/v1/models",
+});
+const DEFAULT_MODELS_PATH = "/models";
 
 /**
  * Headers a caller-supplied `extraHeaders` map may not set: hop-by-hop headers
@@ -77,16 +112,37 @@ const BLOCKED_EXTRA_HEADERS = new Set([
   "upgrade",
 ]);
 
-function endpointUrl(base: string, suffix: string): string {
+function endpointUrl(base: string, suffix: string, query: Readonly<Record<string, string>> = {}): string {
   const url = new URL(base);
   url.pathname = url.pathname.replace(/\/+$/, "") + suffix;
+  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
   return url.toString();
 }
 
-/** The chat/messages/responses endpoint URL for a provider. */
+/** The chat/messages/responses endpoint URL of a provider whose URL does not
+ * depend on the model. Throws for Google: use {@link chatUrls}. */
 export function chatUrl(p: UpstreamProvider): string {
-  const family = familyForProviderType(p.type);
-  return endpointUrl(p.baseUrl, family === "anthropic" ? "/v1/messages" : family === "openai_responses" ? "/responses" : "/chat/completions");
+  const path = CHAT_PATHS[familyForProviderType(p.type)];
+  if (path === undefined) throw new Error(`${p.type} endpoint URLs depend on the model; use chatUrls`);
+  return endpointUrl(p.baseUrl, path);
+}
+
+/**
+ * The generation URLs of an endpoint per transport mode (ARCH §5.4). Google:
+ * `{base}/models/{model}:generateContent` and
+ * `:streamGenerateContent?alt=sse`; every other family uses one URL for both.
+ */
+export function chatUrls(p: UpstreamProvider, upstreamModel: string): UpstreamUrls {
+  if (familyForProviderType(p.type) !== "google_generative_ai") {
+    const url = chatUrl(p);
+    return { buffered: url, stream: url };
+  }
+  const g = GOOGLE_API;
+  const model = `${g.MODELS_PATH}/${encodeURIComponent(upstreamModel)}`;
+  return {
+    buffered: endpointUrl(p.baseUrl, model + g.BUFFERED_ACTION),
+    stream: endpointUrl(p.baseUrl, model + g.STREAM_ACTION, g.STREAM_QUERY),
+  };
 }
 
 export function embeddingsUrl(p: UpstreamProvider): string {
@@ -120,8 +176,13 @@ export function videosUrl(p: UpstreamProvider, suffix = ""): string {
   return endpointUrl(p.baseUrl, `/videos${suffix}`);
 }
 
-export function modelsUrl(p: UpstreamProvider): string {
-  return endpointUrl(p.baseUrl, familyForProviderType(p.type) === "anthropic" ? "/v1/models" : "/models");
+/** The models-list URL; Google adds its page size and an optional page token. */
+export function modelsUrl(p: UpstreamProvider, pageToken?: string): string {
+  const family = familyForProviderType(p.type);
+  const path = MODELS_PATHS[family] ?? DEFAULT_MODELS_PATH;
+  if (family !== "google_generative_ai") return endpointUrl(p.baseUrl, path);
+  const g = GOOGLE_API;
+  return endpointUrl(p.baseUrl, path, { ...g.LIST_QUERY, ...(pageToken ? { [g.PAGE_TOKEN_PARAM]: pageToken } : {}) });
 }
 
 /**
@@ -138,15 +199,18 @@ export function buildHeaders(p: UpstreamProvider, extra?: Record<string, string>
       if (!BLOCKED_EXTRA_HEADERS.has(key)) headers[key] = v;
     }
   }
-  if (familyForProviderType(p.type) === "anthropic") {
+  const family = familyForProviderType(p.type);
+  if (family === "anthropic") {
     if (p.apiKey) headers["x-api-key"] = p.apiKey;
+  } else if (family === "google_generative_ai") {
+    if (p.apiKey) headers[GOOGLE_API.AUTH_HEADER] = p.apiKey;
   } else if (p.apiKey) {
     headers["authorization"] = `Bearer ${p.apiKey}`;
   }
   if (extra) for (const [k, v] of Object.entries(extra)) headers[k.toLowerCase()] = v;
   // Version is an operator-owned format choice, never a custom/client header.
   // Unset still wins over old ignored extraHeaders, retaining legacy behavior.
-  if (familyForProviderType(p.type) === "anthropic") {
+  if (family === "anthropic") {
     headers["anthropic-version"] = parseAnthropicVersion(p.anthropicVersion);
   }
   return headers;

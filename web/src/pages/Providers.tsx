@@ -9,7 +9,14 @@ import { ModelList } from "../components/ModelList";
 import { useToast } from "../components/Toast";
 import { useI18n } from "../lib/i18n";
 import { ANTHROPIC_VERSIONS, DEFAULT_ANTHROPIC_VERSION } from "../../../server/src/core/format/anthropicVersion";
-import type { AnthropicVersion, Provider, ProviderEndpoint, ProviderModels, ProviderTestResult, ProviderType, Proxy } from "../types";
+import { FAMILIES } from "../../../server/src/core/ir/params";
+import {
+  CHAT_REASONING_FIELDS,
+  DEFAULT_REPLAY_POLICY,
+  FOREIGN_THINKING_MODES,
+  presetReplayPolicy,
+} from "../../../server/src/core/context/policy";
+import type { AnthropicVersion, Provider, ProviderEndpoint, ProviderModels, ProviderTestResult, ProviderType, Proxy, ReplayPolicy } from "../types";
 
 interface Data {
   providers: Provider[];
@@ -38,6 +45,9 @@ interface FormState {
   maxOutputTokens: string;
   /** "" = direct connection; otherwise the id of a saved proxy. */
   proxyId: string;
+  /** The operator's explicit policy values (edit: the stored partial). Unset
+   * keys show the D1 preset (new providers) or the default. */
+  replayPolicy: Partial<ReplayPolicy>;
   enabled: boolean;
   /** The list already stored for this provider (edit only), shown until a test
    * replaces it. */
@@ -57,6 +67,7 @@ const EMPTY: FormState = {
   extraHeaders: "",
   maxOutputTokens: "",
   proxyId: "",
+  replayPolicy: {},
   enabled: true,
   storedModels: [],
   test: null,
@@ -84,6 +95,70 @@ function AnthropicVersionSelect({ value, onChange, id, ariaLabel, className = "s
   );
 }
 
+/** Base-URL placeholder message per provider type (the hint key is per type). */
+const BASE_URL_PLACEHOLDER_KEYS: Record<ProviderType, string> = {
+  anthropic: "providers.field.baseUrl.placeholder.anthropic",
+  openai_completion: "providers.field.baseUrl.placeholder.openai",
+  openai_responses: "providers.field.baseUrl.placeholder.openai",
+  google_generative_ai: "providers.field.baseUrl.placeholder.google",
+};
+
+/** Every URL of the form (primary and alternates): the D1 preset input. */
+function formUrls(form: FormState): string[] {
+  return [form.baseUrl, ...form.altEndpoints.map((e) => e.baseUrl)];
+}
+
+/** The replay-policy fieldset (ARCH §4.4). A new provider pre-selects the D1
+ * preset for its URLs and labels it; an edited one keeps its stored value and
+ * only warns when a preset host is set to carry (presets never re-apply). */
+function ReplayPolicyFields({ form, setForm }: { form: FormState; setForm: (f: FormState) => void }) {
+  const { t } = useI18n();
+  const preset = presetReplayPolicy(formUrls(form));
+  const explicit = form.replayPolicy;
+  const fromPreset = !form.id && explicit.foreignThinking === undefined && preset.foreignThinking !== undefined;
+  const effective: ReplayPolicy = { ...DEFAULT_REPLAY_POLICY, ...(form.id ? {} : preset), ...explicit };
+  const presetCarry = Boolean(form.id) && preset.foreignThinking !== undefined && effective.foreignThinking !== preset.foreignThinking;
+  const set = (patch: Partial<ReplayPolicy>) => setForm({ ...form, replayPolicy: { ...explicit, ...patch } });
+  return (
+    <fieldset className="rounded-lg border border-ink-800 bg-ink-950/30 p-3 space-y-3">
+      <legend className="px-1 text-xs font-semibold uppercase tracking-wide text-ink-400">{t("providers.replay.title")}</legend>
+      <p className="text-xs text-ink-500">{t("providers.replay.hint")}</p>
+      <div>
+        <label className="label">
+          {t("providers.replay.foreignThinking.label")}
+          {fromPreset && <span className="badge-gray ml-2 normal-case">{t("providers.replay.preset")}</span>}
+        </label>
+        <select className="select" value={effective.foreignThinking}
+          onChange={(e) => set({ foreignThinking: e.target.value as ReplayPolicy["foreignThinking"] })}>
+          {FOREIGN_THINKING_MODES.map((mode) => (
+            <option key={mode} value={mode}>{t(`providers.replay.foreignThinking.${mode}`)}</option>
+          ))}
+        </select>
+        <p className="mt-1 text-xs text-ink-500">{t("providers.replay.foreignThinking.hint")}</p>
+        {presetCarry && (
+          <p className="mt-1 flex items-start gap-2 text-xs text-amber-300">
+            <i className="bi bi-exclamation-triangle-fill mt-px shrink-0" />
+            <span>{t("providers.replay.presetCarryWarning")}</span>
+          </p>
+        )}
+      </div>
+      <div>
+        <label className="label">{t("providers.replay.chatReasoningField.label")}</label>
+        <select className="select font-mono text-xs" value={effective.chatReasoningField}
+          onChange={(e) => set({ chatReasoningField: e.target.value as ReplayPolicy["chatReasoningField"] })}>
+          {CHAT_REASONING_FIELDS.map((field) => <option key={field} value={field}>{field}</option>)}
+        </select>
+        <p className="mt-1 text-xs text-ink-500">{t("providers.replay.chatReasoningField.hint")}</p>
+      </div>
+      <div>
+        <Toggle checked={effective.googleDummySignature} onChange={(v) => set({ googleDummySignature: v })}
+          label={t("providers.replay.googleDummySignature.label")} />
+        <p className="mt-1 text-xs text-ink-500">{t("providers.replay.googleDummySignature.hint")}</p>
+      </div>
+    </fieldset>
+  );
+}
+
 export function Providers() {
   const { t } = useI18n();
   const { user } = useAuth();
@@ -92,11 +167,7 @@ export function Providers() {
   // read-only view the catalog and service editors need.
   const isAdmin = user?.role === "admin";
   const versionId = useId();
-  const TYPE_LABELS: Record<ProviderType, string> = {
-    openai_completion: t("providers.type.openai_completion"),
-    openai_responses: t("providers.type.openai_responses"),
-    anthropic: t("providers.type.anthropic"),
-  };
+  const TYPE_LABELS = Object.fromEntries(FAMILIES.map((tp) => [tp, t(`providers.type.${tp}`)])) as Record<ProviderType, string>;
   const { data, loading, error, reload } = useAsync<Data>(async () => {
     const [p, pm] = await Promise.all([
       api.get<{ providers: Provider[] }>("/providers"),
@@ -135,6 +206,7 @@ export function Providers() {
       extraHeaders: p.extraHeaders ? JSON.stringify(p.extraHeaders, null, 2) : "",
       maxOutputTokens: p.maxOutputTokens != null ? String(p.maxOutputTokens) : "",
       proxyId: p.proxyId != null ? String(p.proxyId) : "",
+      replayPolicy: p.replayPolicy ?? {},
       enabled: p.enabled,
       storedModels: storedFor(p.id),
       test: null,
@@ -209,6 +281,9 @@ export function Providers() {
         extraHeaders,
         maxOutputTokens: motRaw ? Number(motRaw) : null,
         proxyId: form.proxyId ? Number(form.proxyId) : null,
+        // Explicit values only: on creation the server adds the same D1 preset
+        // the form shows; on edit this is the stored policy as the operator left it.
+        replayPolicy: Object.keys(form.replayPolicy).length ? form.replayPolicy : null,
         altEndpoints: form.altEndpoints.filter((e) => e.baseUrl.trim()).length
           ? form.altEndpoints.filter((e) => e.baseUrl.trim())
           : null,
@@ -369,22 +444,14 @@ export function Providers() {
               <div>
                 <label className="label">{t("providers.field.type.label")}</label>
                 <select className="select" value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value as ProviderType })}>
-                  <option value="openai_completion">{t("providers.type.openai_completion")}</option>
-                  <option value="openai_responses">{t("providers.type.openai_responses")}</option>
-                  <option value="anthropic">{t("providers.type.anthropic")}</option>
+                  {FAMILIES.map((tp) => <option key={tp} value={tp}>{TYPE_LABELS[tp]}</option>)}
                 </select>
               </div>
             </div>
             <div>
               <label className="label">{t("providers.field.baseUrl.label")}</label>
-              <input className="input font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder={form.type === "anthropic" ? t("providers.field.baseUrl.placeholder.anthropic") : t("providers.field.baseUrl.placeholder.openai")} />
-              <p className="mt-1 text-xs text-ink-500">
-                {form.type === "anthropic"
-                  ? t("providers.field.baseUrl.hint.anthropic")
-                  : form.type === "openai_responses"
-                    ? t("providers.field.baseUrl.hint.openai_responses")
-                    : t("providers.field.baseUrl.hint.openai_completion")}
-              </p>
+              <input className="input font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder={t(BASE_URL_PLACEHOLDER_KEYS[form.type])} />
+              <p className="mt-1 text-xs text-ink-500">{t(`providers.field.baseUrl.hint.${form.type}`)}</p>
             </div>
             {form.type === "anthropic" && (
               <div>
@@ -465,6 +532,7 @@ export function Providers() {
               </select>
               <p className="mt-1 text-xs text-ink-500">{t("providers.field.proxy.hint")}</p>
             </div>
+            <ReplayPolicyFields form={form} setForm={setForm} />
             <div>
               <label className="label">{t("providers.field.extraHeaders.label")}</label>
               <textarea className="input font-mono text-xs" rows={3} value={form.extraHeaders} onChange={(e) => setForm({ ...form, extraHeaders: e.target.value })} placeholder='{"x-custom": "value"}' />

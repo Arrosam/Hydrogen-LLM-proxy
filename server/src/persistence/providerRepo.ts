@@ -7,6 +7,7 @@ import type { ProviderEndpointConfig, UpstreamProvider } from "../core/upstream/
 import type { AnthropicVersion } from "../core/format/anthropicVersion";
 import type { ProviderType } from "../core/format/family";
 import type { EgressProxy } from "../core/upstream/egress/types";
+import type { ReplayPolicy } from "../core/context/policy";
 
 export interface ProviderInput extends ProviderEndpointConfig {
   name: string;
@@ -19,6 +20,8 @@ export interface ProviderInput extends ProviderEndpointConfig {
   altEndpoints?: ProviderEndpointConfig[] | null;
   /** Egress proxy to route this provider's traffic through. null = direct. */
   proxyId?: number | null;
+  /** Stored partial replay policy (ARCH §4.4). null = defaults. */
+  replayPolicy?: Partial<ReplayPolicy> | null;
   enabled?: boolean;
 }
 
@@ -34,6 +37,8 @@ export interface PublicProvider {
   maxOutputTokens: number | null;
   altEndpoints: ProviderEndpointConfig[] | null;
   proxyId: number | null;
+  /** The stored partial policy exactly as saved; null = defaults (ARCH §4.4). */
+  replayPolicy: Partial<ReplayPolicy> | null;
   enabled: boolean;
   createdAt: number;
 }
@@ -76,6 +81,7 @@ export class ProviderRepo {
         maxOutputTokens: input.maxOutputTokens ?? null,
         altEndpoints: input.altEndpoints ?? null,
         proxyId: input.proxyId ?? null,
+        replayPolicy: input.replayPolicy ?? null,
         enabled: input.enabled ?? true,
       })
       .returning()
@@ -92,6 +98,7 @@ export class ProviderRepo {
     if (input.maxOutputTokens !== undefined) patch.maxOutputTokens = input.maxOutputTokens;
     if (input.altEndpoints !== undefined) patch.altEndpoints = input.altEndpoints;
     if (input.proxyId !== undefined) patch.proxyId = input.proxyId;
+    if (input.replayPolicy !== undefined) patch.replayPolicy = input.replayPolicy;
     if (input.enabled !== undefined) patch.enabled = input.enabled;
     if (input.apiKey !== undefined) {
       if (input.apiKey === null || input.apiKey === "") {
@@ -120,12 +127,12 @@ export class ProviderRepo {
       maxOutputTokens: p.maxOutputTokens ?? null,
       altEndpoints: p.altEndpoints ?? null,
       proxyId: p.proxyId ?? null,
+      replayPolicy: p.replayPolicy ?? null,
       enabled: p.enabled,
       createdAt: asMillis(p.createdAt),
     };
   }
 
-  /** Materialize a provider row (decrypted key) for making upstream calls. */
   /**
    * Materialize a provider row (decrypted key) for making upstream calls.
    *
