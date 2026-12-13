@@ -4,6 +4,7 @@ import type { Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
 import type { ResponseData, StreamContext, StreamEvent } from "../ir/stream";
 import { guardToolArguments } from "../ir/toolArguments";
+import { stripForwardEnvelopes } from "./forwardEnvelope";
 
 /**
  * Runtime registry of the format subclasses. The base Request/Response classes
@@ -47,7 +48,7 @@ function responseClass(family: Family): ResponseClass {
 
 /** Parse a client wire request into a canonical Request. */
 export function parseRequest(family: Family, body: Record<string, unknown>, version?: AnthropicVersion): Request {
-  return requestClass(family).parse(body, version);
+  return requestClass(family).parse(stripForwardEnvelopes(family, body), version);
 }
 
 /** Build an egress Request of `family` from canonical data (for sending upstream). */
