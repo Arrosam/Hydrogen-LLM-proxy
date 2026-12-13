@@ -188,6 +188,26 @@ function parseTools(raw: unknown): Tool[] | undefined {
   return tools.length ? tools : undefined;
 }
 
+/** The canonical tool count a Gemini `tools` array declares (ARCH §5.4): one
+ * `functionDeclarations` entry packs many functions, any other entry is one
+ * native tool. Undefined when an entry or declaration is malformed. */
+export function googleWireToolCount(raw: readonly unknown[]): number | undefined {
+  let count = 0;
+  for (const entry of raw) {
+    if (!isRecord(entry) || !Object.keys(entry).length) return undefined;
+    const declarations = entry[GOOGLE_REQUEST.FUNCTION_DECLARATIONS];
+    if (declarations === undefined) { count++; continue; }
+    if (!Array.isArray(declarations) || !declarations.every(validDeclaration)) return undefined;
+    count += declarations.length;
+  }
+  return count;
+}
+
+function validDeclaration(d: unknown): boolean {
+  const schema = isRecord(d) ? d.parametersJsonSchema ?? d.parameters : undefined;
+  return isRecord(d) && typeof d.name === "string" && d.name.length > 0 && (schema == null || isRecord(schema));
+}
+
 /** `toolConfig` as a canonical choice; anything beyond one plain mode stays native. */
 function parseToolConfig(raw: unknown): ToolChoice | undefined {
   if (!isRecord(raw)) return undefined;

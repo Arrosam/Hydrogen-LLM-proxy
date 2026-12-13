@@ -4,6 +4,7 @@ import { isRedactedReasoning, type ContentPart, type Message, type ServerToolRes
 import type { Family } from "../core/ir/params";
 import type { Request } from "../core/ir/request";
 import { buildRequest, parseRequest } from "../core/format/registry";
+import { googleWireToolCount } from "../core/format/google/request";
 import { buildErrorBody } from "../core/proxy/errors";
 import type { HttpTool } from "./toolHttp";
 import { PAUSED_TOOL_MARKER, serverToolOutcome } from "./toolHttp";
@@ -197,8 +198,18 @@ export function rewriteServerTools(tools: Tool[] | undefined, matched: HostedSer
 function wireTools(value: unknown, egressFamily: Family, ingressFamily: Family): Tool[] | undefined {
   if (value == null) return undefined;
   if (!Array.isArray(value)) throw new ServerToolPreflightError("tools must be an array", ingressFamily);
+  const declared = egressFamily === "google_generative_ai" ? googleWireToolCount(value) : wireToolEntries(value, egressFamily);
+  if (declared === undefined) throw new ServerToolPreflightError("Invalid tool declaration", ingressFamily);
+  const parsed = parseRequest(egressFamily, { model: "preflight", messages: [], input: [], tools: value }).tools;
+  if ((parsed?.length ?? 0) !== declared) throw new ServerToolPreflightError("Invalid tool declaration", ingressFamily);
+  return parsed;
+}
+
+/** The tool count of a one-tool-per-entry wire (Chat, Messages, Responses);
+ * undefined when an entry is malformed. */
+function wireToolEntries(value: readonly unknown[], egressFamily: Family): number | undefined {
   for (const entry of value) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new ServerToolPreflightError("Invalid tool declaration", ingressFamily);
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
     const tool = entry as Record<string, unknown>;
     const name = egressFamily === "openai_completion" && (tool.type === "function" || tool.type === "custom")
       ? (tool[tool.type] as Record<string, unknown> | undefined)?.name : tool.name;
@@ -209,12 +220,10 @@ function wireTools(value: unknown, egressFamily: Family, ingressFamily: Family):
       || (name != null && (typeof name !== "string" || !name))
       || (schema != null && (typeof schema !== "object" || Array.isArray(schema)))
       || ((tool.type === "function" || tool.type === "custom") && (typeof name !== "string" || !name))) {
-      throw new ServerToolPreflightError("Invalid tool declaration", ingressFamily);
+      return undefined;
     }
   }
-  const parsed = parseRequest(egressFamily, { model: "preflight", messages: [], input: [], tools: value }).tools;
-  if ((parsed?.length ?? 0) !== value.length) throw new ServerToolPreflightError("Invalid tool declaration", ingressFamily);
-  return parsed;
+  return value.length;
 }
 function wireChoice(value: unknown, egressFamily: Family, ingressFamily: Family): ToolChoice | undefined {
   if (value == null) return undefined;
