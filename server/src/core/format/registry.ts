@@ -10,6 +10,7 @@ import type { ReplayEnvelope, RestoreReport } from "../envelope/restore";
 import { guardToolArguments } from "../ir/toolArguments";
 import { ENVELOPE_MARKERS } from "../envelope/markers";
 import { isReservedId } from "../envelope/recognize";
+import { genId } from "../../util/ids";
 
 /**
  * Runtime registry of the format subclasses. The base Request/Response classes
@@ -230,6 +231,22 @@ async function* publicEvents(events: AsyncGenerator<StreamEvent>, calls: PublicC
   for await (const ev of events) yield mapCallEvent(ev, id => calls.publicOf(id));
 }
 
+/** Prefix of the local response id each client wire shows (ARCH §6.6: never
+ * the upstream response id). */
+export const LOCAL_RESPONSE_ID_PREFIX: Readonly<Record<Family, string>> = Object.freeze({
+  openai_completion: "chatcmpl", anthropic: "msg", openai_responses: "resp", google_generative_ai: "resp",
+});
+
+/** A fresh local response id for a client of `family`. */
+export function localResponseId(family: Family): string {
+  return genId(LOCAL_RESPONSE_ID_PREFIX[family]);
+}
+
+/** The client's events: the stream start carries a local response id. */
+async function* localResponseEvents(events: AsyncGenerator<StreamEvent>, family: Family): AsyncGenerator<StreamEvent> {
+  for await (const ev of events) yield ev.type === "start" ? { ...ev, id: localResponseId(family) } : ev;
+}
+
 /** Build a Response of `family` from canonical data (for rendering to a client).
  * Stamped calls show their public handles. */
 export function buildResponse(family: Family, data: ResponseData): Response {
@@ -253,8 +270,9 @@ export function serializeStream(
   framing: StreamFraming = STREAM_FRAMING.SSE,
 ): AsyncGenerator<string> {
   const serialize = streamSerializer(family, framing);
-  if (!ctx.blocks) return serialize(events, ctx);
-  return serialize(publicEvents(events, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
+  const local = localResponseEvents(events, family);
+  if (!ctx.blocks) return serialize(local, ctx);
+  return serialize(publicEvents(local, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
 }
 
 /** The one framing selection point: a family without the requested framing fails explicitly. */

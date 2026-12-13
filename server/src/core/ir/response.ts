@@ -4,7 +4,7 @@ import type { AssistantSource } from "./producer";
 import type { Usage } from "./usage";
 import { fabricateStream, type ResponseData, type StreamContext } from "./stream";
 import { applyThinkingFormat, type ThinkingFormat } from "./thinkingFormat";
-import { buildResponse, serializeStream } from "../format/registry";
+import { buildResponse, localResponseId, serializeStream } from "../format/registry";
 import { assertContentFamily } from "../format/wire";
 import type { ClientReplaySealer } from "../envelope/types";
 
@@ -114,10 +114,11 @@ export abstract class Response implements ResponseData {
     return new (this.constructor as new (d: ResponseData) => this)({ ...this.data(), content });
   }
 
-  /** Render into any client wire family (dispatched to that family's subclass). */
+  /** Render into any client wire family (dispatched to that family's subclass),
+   * under a local response id. */
   render(family: Family, model: string, opts?: RenderOptions): Record<string, unknown> {
     assertContentFamily(this.content, family);
-    return buildResponse(family, this.data()).renderSelf(model, opts);
+    return buildResponse(family, { ...this.data(), id: localResponseId(family) }).renderSelf(model, opts);
   }
 
   /** A paced client SSE stream (in `family`) fabricated from this complete response. */
