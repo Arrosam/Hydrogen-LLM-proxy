@@ -292,6 +292,13 @@ describe("C5 codec: buffered client render with a sealer", () => {
     expect(out.content).toEqual([{ type: "text", text: "a" }]);
   });
 
+  it("a pending (unstamped) binding is presented without private bytes and never sealed", () => {
+    const { sealer, closed } = fakeSealer();
+    const parsed = AnthropicResponse.parse({ id: "m", model: "x", stop_reason: "end_turn", usage: {}, content: [{ type: "thinking", thinking: "t", signature: "RAW" }] });
+    expect((parsed.renderSelf("m", { sealer }) as { content: unknown[] }).content).toEqual([{ type: "thinking", thinking: "t" }]);
+    expect(closed).toEqual([]);
+  });
+
   it("without a sealer renders exactly as before", () => {
     const out = response([{ type: "reasoning", text: "t", signature: "S", origin: "anthropic", binding: bind(0) }]).renderSelf("m") as { content: unknown[] };
     expect(out.content).toEqual([{ type: "thinking", thinking: "t", signature: "S" }]);
