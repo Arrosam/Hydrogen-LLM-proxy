@@ -38,31 +38,25 @@
 
 ## Residual risks (not changed by this merge)
 
-- Theirs' `fabricateStream` numbers tool calls by content position, so a fabricated Chat
-  Completions stream can emit `tool_calls[].index` values that are not 0-based and sequential
-  (for example 1 after a text block). Upstream-relayed streams are unaffected. Some client SDKs
-  assume sequential indexes; consider remapping in the Chat serializer.
-
-## Second merge: review/anthropic-protocol-update (b519243)
-
-Seven follow-up commits on top of theirs (prewarm rule shared via `missingAnswerFor`/`isAnthropicPrewarm`,
-explicit effort outranks the thinking-level default, stored/ingress Anthropic version honoured in
-provider tests and bench, per-endpoint Anthropic version selector in the web UI). Merged because
-the owner asked for all unlanded work; it is already on origin.
-
-| File | Resolution |
-|---|---|
-| `core/upstream/roundtrip.ts` | Ours' max-tokens prune kept, then theirs' `missingAnswerFor(req, response)`. The prewarm exemption still needs a zero-max-tokens Anthropic request, so pruning cannot fake a prewarm |
-| `transport/admin/providerRoutes.ts` | Theirs' stored-version fallback + ours' strict non-admin transport split |
-| `transport/proxyController.ts` | Union of imports (`usageEstimate` + `missingAnswerFor`) |
-| `core/format/responses.ts` | Theirs' `isAnthropicPrewarm` import added; `FormatConversionError` imported once |
-| `core/format/anthropic.ts` | Theirs' `ANTHROPIC_EFFORTS` + ours' `frameData` |
-
-## Residual risks
-
-- Theirs' `fabricateStream` numbers tool calls by content position, so a fabricated Chat
-  Completions stream can emit `tool_calls[].index` values that are not 0-based and sequential
-  (for example 1 after a text block). Upstream-relayed streams are unaffected. Some client SDKs
-  assume sequential indexes; consider remapping in the Chat serializer.
+- **Chat Completions `tool_calls[].index` is not 0-based / sequential (deferred to the rewrite; not fixed here).**
+  - Where it is emitted: `OpenAICompletionResponse.serializeStream` in `server/src/core/format/completion.ts`,
+    cases `"tool_start"` and `"tool_args_delta"`, which copy the canonical event's `ev.index` straight into
+    `delta.tool_calls[0].index`.
+  - Expected (OpenAI Chat streaming convention, which client SDKs use to accumulate calls): the n-th tool call
+    of a choice has `index` n-1, so the first call is 0 and later calls follow without gaps.
+  - Actual: the canonical `tool_start` index is a content-block position, not a tool ordinal:
+    1. Fabricated streams, NEW with this merge: `fabricateStream` in `server/src/core/ir/stream.ts` iterates
+       `data.content.entries()` and emits `tool_start`/`tool_args_delta`/`tool_stop` with the content
+       position (theirs' shared index namespace, which `collectStream` relies on). Probe: content
+       `[text, tool_use, tool_use]` serialized to Chat gives indexes `[1, 2]`, expected `[0, 1]`. On
+       `bd80db0` this path used a separate `toolIndex` counter and gave `[0, 1]`. Callers:
+       `Response.toStream` (`core/ir/response.ts`), `transport/responseWire.ts`, buffered-chain replay in
+       `execution/modelService.ts`.
+    2. Anthropic upstream relayed to a Chat client, PRE-EXISTING on `bd80db0`: `AnthropicResponse.parseStream`
+       emits `tool_start` with the Anthropic `content_block` index. Probe: text block 0 + tool_use block 1
+       gives index `[1]`, expected `[0]`. Other cross-family relays (for example Responses `output_index`)
+       were not probed.
+  - Suggested fix (rewrite plan): in `OpenAICompletionResponse.serializeStream`, map each new `ev.index` to the
+    next ordinal (a per-stream Map) and use that ordinal for both cases; keep the canonical index unchanged.
 - `responsesController` "settles a 4/8 MiB stateful client tool call" run close to vitest's 5 s
   default under full-suite load (1.1-3.8 s in isolation); one full run timed out.
