@@ -5,6 +5,7 @@ import { fabricateStream, type ResponseData, type StreamContext } from "./stream
 import { applyThinkingFormat, type ThinkingFormat } from "./thinkingFormat";
 import { buildResponse, serializeStream } from "../format/registry";
 import { assertContentFamily } from "../format/wire";
+import type { ClientReplaySealer } from "../envelope/types";
 
 export type { ResponseData };
 
@@ -13,6 +14,9 @@ export interface RenderOptions {
   /** Which wire spelling reasoning goes out under. Meaningful on the Chat
    * Completions wire only; the other two have one native shape each. */
   thinkingFormat?: ThinkingFormat;
+  /** Generation-scoped writer of sealed client carriers (ARCH §6.7). Absent
+   * (bench/internal, no client token) = no private bytes on output. */
+  sealer?: ClientReplaySealer;
 }
 
 /**

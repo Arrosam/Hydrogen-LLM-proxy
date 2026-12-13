@@ -86,6 +86,10 @@ export interface GenerationParams {
   verbosity?: "low" | "medium" | "high";
   /** Extended thinking / reasoning level. */
   thinking?: ThinkingLevel;
+  /** Google ingress only (`thinkingConfig.includeThoughts`): false hides readable
+   * thought parts from that client while their protected records still travel
+   * as opaque companions (ARCH §5.4, §6.4). */
+  includeThoughts?: boolean;
   /** Provider-specific params with no canonical field, passed through verbatim. */
   extra?: Record<string, unknown>;
   /**
@@ -126,7 +130,7 @@ export const GENERATION_PARAM_KEYS = {
   responsesText: true, stop: true, frequencyPenalty: true, presencePenalty: true,
   repetitionPenalty: true, seed: true, n: true, logprobs: true, topLogprobs: true,
   logitBias: true, responseFormat: true, parallelToolCalls: true, serviceTier: true,
-  user: true, verbosity: true, thinking: true, extra: true, cacheHint: true,
+  user: true, verbosity: true, thinking: true, includeThoughts: true, extra: true, cacheHint: true,
   cacheTtlMinutes: true, forwardHeaders: true, passthrough: true,
 } satisfies Record<OverridableParam, true>;
 

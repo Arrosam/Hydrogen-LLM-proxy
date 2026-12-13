@@ -10,6 +10,8 @@ import {
 } from "./content";
 import type { SendTarget, Transport } from "../upstream/transport";
 import type { RelayResult, SendResult } from "../upstream/outcome";
+import type { CarrierRef } from "../envelope/types";
+import type { ReplayPolicy } from "../context/policy";
 
 /** The canonical, format-independent request the proxy carries internally. */
 export interface RequestData {
@@ -46,6 +48,17 @@ export interface RenderTarget {
   anthropicVersion?: AnthropicVersion;
   /** The provider's hard output-token cap; thinking budgets fit under it. */
   providerMaxOutputTokens?: number;
+  /** The target provider's resolved replay policy; the Chat renderer reads
+   * `chatReasoningField` from it (ARCH §5.2). Absent = the defaults. */
+  replayPolicy?: Readonly<ReplayPolicy>;
+}
+
+/** What a client request parse may hand back besides the canonical request. */
+export interface ParseOptions {
+  /** Sink for carrier values extracted from declared carrier positions before
+   * normalization (ARCH §6.4 step 1). Absent = the parser still removes carrier
+   * syntax but reports nothing. */
+  carriers?: CarrierRef[];
 }
 
 /**

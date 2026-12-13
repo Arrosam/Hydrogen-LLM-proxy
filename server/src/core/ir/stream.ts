@@ -6,6 +6,8 @@ import type { ThinkingFormat } from "./thinkingFormat";
 import { genId, nowSeconds } from "../../util/ids";
 import { num, safeJsonParse } from "../format/wire";
 import type { Family } from "./params";
+import type { PartReplay } from "./producer";
+import type { ClientReplaySealer } from "../envelope/types";
 import { MAX_SSE_FRAME_BYTES, MalformedStreamError, parseToolArguments, UpstreamStreamError } from "./toolArguments";
 
 /**
@@ -39,7 +41,8 @@ export type StreamEvent =
    * continue emitting unindexed deltas, which merge only while adjacent. */
   | { type: "text_start"; index: number; part?: TextPart }
   | { type: "text_delta"; text: string; index?: number }
-  | { type: "text_stop"; index: number }
+  /** `replay`: a signature that arrives with the block's close (ARCH §2.5). */
+  | { type: "text_stop"; index: number; replay?: PartReplay }
   | { type: "citations_delta"; index: number; citation: unknown }
   /** A completed provider-native block; a repeated index replaces that block. */
   | { type: "content_part"; index?: number; part: ContentPart }
@@ -53,13 +56,18 @@ export type StreamEvent =
    * payload arrives whole on the block's start event and rides in `signature` —
    * so a consumer that only watches `reasoning_delta` would see the block as
    * empty and drop it. Only a same-family replay can restore such a block; every
-   * other family must discard it rather than invent text for it. */
-  | { type: "reasoning_start"; index?: number; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"] }
+   * other family must discard it rather than invent text for it.
+   *
+   * `replay` is the rewrite's replacement for `id`, `signature`, `redacted`
+   * and `origin` (which coexist until card C13): a redacted Anthropic block
+   * announces `anthropic_redacted` on start, signatures arrive on stop, and
+   * fragments of one block combine at its own index (ARCH §2.5). */
+  | { type: "reasoning_start"; index?: number; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"]; replay?: PartReplay }
   | { type: "reasoning_delta"; text: string; index?: number }
-  | { type: "reasoning_stop"; index?: number; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"] }
-  | { type: "tool_start"; index: number; id: string; name: string; /** Wire family that produced this call; a same-family replay may emit its argument text verbatim. */ family?: Family; anthropic?: Record<string, unknown> }
+  | { type: "reasoning_stop"; index?: number; id?: string; signature?: string; redacted?: boolean; origin?: ReasoningPart["origin"]; replay?: PartReplay }
+  | { type: "tool_start"; index: number; id: string; name: string; /** Wire family that produced this call; a same-family replay may emit its argument text verbatim. */ family?: Family; anthropic?: Record<string, unknown>; replay?: PartReplay }
   | { type: "tool_args_delta"; index: number; delta: string }
-  | { type: "tool_stop"; index: number }
+  | { type: "tool_stop"; index: number; replay?: PartReplay }
   /** A provider-executed call the proxy ran itself. Distinct from `tool_start`:
    * the client is not being asked to run anything, so it must not appear in a
    * client's pending-tool bookkeeping. */
@@ -81,6 +89,9 @@ export interface StreamContext {
    * Completions serializer has a choice to make (see ir/thinkingFormat.ts);
    * the other two have exactly one native shape each. */
   thinkingFormat?: ThinkingFormat;
+  /** Generation-scoped writer of sealed client carriers (ARCH §6.3, §6.7).
+   * Absent (bench/internal, no client token) = no private bytes on output. */
+  sealer?: ClientReplaySealer;
 }
 
 // --- generic SSE frame parser -------------------------------------------

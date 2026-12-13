@@ -7,8 +7,18 @@
  */
 
 import type { Family } from "./params";
+import type { AssistantSource, BlockBinding } from "./producer";
 
-export interface TextPart {
+/**
+ * Ownership of an assistant part (ARCH §2.3). Every assistant content kind can
+ * carry a binding; it is set only by execution (actual upstream producer) or by
+ * an authenticated restore, never accepted from client wire fields.
+ */
+export interface BoundPart {
+  binding?: BlockBinding;
+}
+
+export interface TextPart extends BoundPart {
   type: "text";
   text: string;
   /** Native citations retain their source indexes; never flatten across blocks. */
@@ -18,7 +28,7 @@ export interface TextPart {
   cacheControl?: unknown;
 }
 
-export interface ImagePart {
+export interface ImagePart extends BoundPart {
   type: "image";
   detail?: "auto" | "low" | "high";
   source: { kind: "base64"; mediaType: string; data: string } | { kind: "url"; url: string };
@@ -40,7 +50,7 @@ export type FileSource =
 
 /** A document/file attachment (PDF etc.): Anthropic `document`, Responses
  * `input_file`, Chat Completions `file` content part. */
-export interface FilePart {
+export interface FilePart extends BoundPart {
   /** Exact native document source/context/citation settings for same-family replay. */
   anthropic?: Record<string, unknown>;
   type: "file";
@@ -52,7 +62,7 @@ export interface FilePart {
 /** A content part one wire family understands and the others cannot express
  * (e.g. Chat Completions `input_audio`). Replayed verbatim to the SAME family;
  * dropped when crossing families. */
-export interface OpaquePart {
+export interface OpaquePart extends BoundPart {
   type: "opaque";
   family: Family;
   value: unknown;
@@ -60,7 +70,7 @@ export interface OpaquePart {
   required?: boolean;
 }
 
-export interface ToolUsePart {
+export interface ToolUsePart extends BoundPart {
   /** Protocol data only: caller/toolset metadata never conveys local authority. */
   anthropic?: Record<string, unknown>;
   type: "tool_use";
@@ -107,8 +117,11 @@ export interface ToolResultPart {
   hydrogenTool?: ToolUsePart["hydrogenTool"];
 }
 
-/** A reasoning/thinking block produced by the model (extended thinking). */
-export interface ReasoningPart {
+/** A reasoning/thinking block produced by the model (extended thinking).
+ * `origin`, `signature`, `itemId` and `redacted` are the pre-rewrite replay
+ * fields; they coexist with {@link BoundPart.binding} until card C13 deletes
+ * them (ARCH §2.4). */
+export interface ReasoningPart extends BoundPart {
   /** Wire family that issued the opaque signature; never replay across families. */
   origin?: "anthropic" | "openai_responses" | "openai_completion";
   type: "reasoning";
@@ -135,7 +148,7 @@ export interface ReasoningPart {
  * block type decides which protocol block carries them. Same-family replay only;
  * the other families drop it rather than invent a shape they do not have.
  */
-export interface ServerToolResultPart {
+export interface ServerToolResultPart extends BoundPart {
   type: "server_tool_result";
   family: "anthropic" | "openai_responses";
   /** Provider-executed call id, referenced by the result half of the pair. */
@@ -181,6 +194,10 @@ export interface Message {
   content: ContentPart[];
   /** OpenAI Chat Completions participant name, kept for same-family replay. */
   name?: string;
+  /** Producer of a homogeneous assistant generation: a convenience, not proof
+   * about any part. Stamped only by execution on its own output or restored
+   * from an authenticated carrier / trusted snapshot (ARCH §2.2). */
+  source?: AssistantSource;
 }
 
 export interface Tool {

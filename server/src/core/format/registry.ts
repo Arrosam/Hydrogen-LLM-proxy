@@ -1,6 +1,6 @@
 import type { Family } from "../ir/params";
 import type { AnthropicVersion } from "./anthropicVersion";
-import type { Request, RequestData } from "../ir/request";
+import type { ParseOptions, Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
 import type { ResponseData, StreamContext, StreamEvent } from "../ir/stream";
 import { guardToolArguments } from "../ir/toolArguments";
@@ -11,12 +11,15 @@ import { stripForwardEnvelopes } from "./forwardEnvelope";
  * dispatch across families (e.g. a response parsed from the egress format is
  * rendered into the ingress format) without statically importing the subclasses,
  * which would form an import cycle. Each format module self-registers at load;
- * `core/format/index.ts` imports all three so the table is populated.
+ * `core/format/index.ts` imports every codec so the table is populated. A
+ * family without a registered codec fails explicitly at dispatch.
  */
 
 export interface RequestClass {
   new (data: RequestData): Request;
-  parse(body: Record<string, unknown>, version?: AnthropicVersion): Request;
+  /** `opts.carriers` collects client carrier values (ARCH §6.4); card C9
+   * wires it through {@link parseRequest}. */
+  parse(body: Record<string, unknown>, version?: AnthropicVersion, opts?: ParseOptions): Request;
 }
 
 export interface ResponseClass {

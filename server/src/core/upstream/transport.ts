@@ -68,6 +68,14 @@ export interface TransportStreamResult {
   body: Readable;
 }
 
+/** An upstream endpoint's URLs per transport mode. Google's URL depends on the
+ * model and on streaming (`:generateContent` vs `:streamGenerateContent?alt=sse`),
+ * so a target carries both and the round trip picks one (ARCH §5.4). */
+export interface UpstreamUrls {
+  buffered: string;
+  stream: string;
+}
+
 /**
  * Everything a single send needs beyond the canonical request: the concrete
  * upstream target, resolved from the catalog for one attempt. `url` and
@@ -80,6 +88,9 @@ export interface SendTarget {
   thinkingParser?: ThinkingParser;
   upstreamModel: string;
   url: string;
+  /** Per-mode URLs; supersedes `url` once the round trip picks by mode (card
+   * C9). Both coexist until card C13. */
+  urls?: UpstreamUrls;
   headers: Record<string, string>;
   providerMaxOutputTokens?: number;
   timeoutMs: number;
