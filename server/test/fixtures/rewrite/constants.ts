@@ -9,7 +9,7 @@ import type { Family } from "../../../src/core/ir/params";
 /** Card status of the rewrite (ARCH §11.2) on the integration branch under test. */
 export const CARDS = Object.freeze({
   /** Cards merged into feat/dsh-mode-rewrite at the tested commit. */
-  IMPLEMENTED: Object.freeze(["C0", "C1", "C2", "C3", "C4", "C5", "C6"]),
+  IMPLEMENTED: Object.freeze(["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C10"]),
   /** What each not-yet-merged card provides, for the pending tags. */
   PROVIDES: Object.freeze({
     C7: "Responses codec + rules",
