@@ -1,12 +1,14 @@
-import { historyMessages, publicHistoryItem, hasPrivateHistoryField, MAX_HISTORY_CONTEXT_BYTES } from "../persistence/conversationHistory";
+import { historyMessages, publicHistoryItem, hasPrivateHistoryField, MAX_HISTORY_CONTEXT_BYTES, storedHistory, trustedHistory, withoutRetainedGenerations } from "../persistence/conversationHistory";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { Family } from "../core/format/family";
-import { buildRequest, buildResponse, parseRequest } from "../core/format/registry";
+import { buildRequest, buildResponse, parseClientRequest } from "../core/format/registry";
+import type { EnvelopeBinding } from "../core/envelope/types";
 import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import { FormatConversionError } from "../core/format/errors";
 import type { Message } from "../core/ir/content";
+import type { StreamEvent } from "../core/ir/stream";
 import type { RequestOverrides } from "../core/ir/params";
 import { ZERO_USAGE } from "../core/ir/usage";
 import { thinkingReplayError } from "../core/ir/thinkingReplay";
@@ -14,6 +16,7 @@ import { requireClientToken } from "../auth/tokenAuth";
 import { buildErrorBody } from "../core/proxy/errors";
 import { parseService, isChatPipeline, isAgent, serviceCategory, serviceThinkingFormat, stepOverrides } from "../execution/definition";
 import { runHostedTools, HostedRunError } from "../execution/hostedToolLoop";
+import { EXECUTION_REPLAY, generationOf, type Generation, type ModelService } from "../execution/modelService";
 import { countAttempts } from "../execution/serviceCall";
 import { collectServerToolCalls, serverToolDeclaration, serverToolParts, serverToolResponseContent, ServerToolPreflightError, validateServerToolInput } from "../execution/serverTools";
 import { withLiveTools, type ServiceSnapshot } from "../execution/serviceSnapshot";
@@ -24,7 +27,7 @@ import { ProgressRecorder } from "../observability/progressRecorder";
 import { genId } from "../util/ids";
 import type { ProxyDeps } from "./deps";
 import { JsonKeepalive } from "./jsonKeepalive";
-import { messagesToItems, responseWire } from "./responseWire";
+import { messagesToItems, responseWire, type SealerFor } from "./responseWire";
 import { liveResponseWire } from "./liveResponseWire";
 import type { InvokeValue } from "../execution/outcome";
 
@@ -56,6 +59,19 @@ function nativeFailure(family: Family, status: number, message: string, source?:
 function hasToolOverlay(params?: RequestOverrides): boolean {
   return !!params && ((!!params.extra && Object.hasOwn(params.extra, "tools"))
     || (!!params.passthrough?.params && Object.hasOwn(params.passthrough.params, "tools")));
+}
+
+/** The executor, reporting each successful stream's generation before its first
+ * event is relayed. The live wire needs it to show the generation's public call
+ * handles and seal its blocks (ARCH §6.3); the hosted loop relays only events.
+ * Every other member is the executor's own (prototype delegation). */
+function reportingGenerations(executor: ModelService, seen: (generation: Generation | undefined) => void): ModelService {
+  const stream: ModelService["stream"] = async (...args) => {
+    const outcome = await executor.stream(...args);
+    if (outcome.result.ok) seen(generationOf(outcome.result.value));
+    return outcome;
+  };
+  return Object.create(executor, { stream: { value: stream } }) as ModelService;
 }
 
 /** Durable, API-Key-owned orchestration; the regular proxy remains the stateless path. */
@@ -165,6 +181,13 @@ export class ResponsesController {
     });
   }
 
+  /** The generation-scoped carrier writer for the authenticated key (ARCH §6.7):
+   * none without a binding or replay keys, nor for an unkeyed producer (ARCH §3). */
+  private sealerFor(binding: EnvelopeBinding | null): SealerFor {
+    return generation => binding && generation.source.provider !== EXECUTION_REPLAY.UNKEYED_PROVIDER
+      ? this.deps.replay?.envelope.createSealer(binding, generation.source, generation.turn) : undefined;
+  }
+
   private validateItems(input: WireItem[]): void {
     for (const item of input) {
       if (hasPrivateHistoryField(item)) throw new ResponseStateError("Reserved conversation item field", 400);
@@ -196,7 +219,12 @@ export class ResponsesController {
     if (body.prompt !== undefined) throw new ResponseStateError("Provider-stored prompt templates are not supported", 400);
     if (Array.isArray(body.input)) this.validateItems(z.array(z.record(z.string(), z.unknown())).parse(body.input));
     validateServerToolInput(clean, family);
-    let request = parseRequest(family, clean, ingressAnthropicVersion(family, req.headers["anthropic-version"]));
+    // Carriers open only under the authenticated key; private history is
+    // loaded below from scoped state, never from matching public content.
+    const replay = this.deps.replay;
+    const binding = replay ? replay.keyring.clientBinding(token.id, token.keyHash) : null;
+    const ingressReplay = replay ? { envelope: replay.envelope, binding } : undefined;
+    let request = parseClientRequest(family, clean, ingressAnthropicVersion(family, req.headers["anthropic-version"]), ingressReplay).request;
     const allow = family === "anthropic" ? ["anthropic-beta"] : ["openai-beta", "http-referer", "x-title"];
     const forwarded: Record<string, string> = {};
     for (const name of allow) if (typeof req.headers[name] === "string") forwarded[name] = req.headers[name] as string;
@@ -210,7 +238,7 @@ export class ResponsesController {
     if (conversationId && !conversation) throw new ResponseStateError("Conversation not found");
     if (conversation) {
       const retainedItems = this.repo.allItems(conversation.id, token.id);
-      prefix = historyMessages(retainedItems);
+      prefix = historyMessages(retainedItems, ingressReplay);
       snapshot = this.repo.conversationSnapshot(conversation.id, token.id);
       if (!snapshot && (this.repo.hasConversationResponses(conversation.id, token.id) || retainedItems.some(hasPrivateHistoryField))) {
         throw new ResponseStateError("The conversation has no retained configuration; start a new session", 409);
@@ -222,7 +250,7 @@ export class ResponsesController {
       if (active(previous) || previous.status === "failed" || previous.status === "cancelled") throw new ResponseStateError("Previous response is not ready for continuation", 409);
       snapshot = this.repo.responseSnapshot(previousId, token.id);
       if (!snapshot) throw new ResponseStateError("The previous response has no retained configuration; start a new session", 409);
-      prefix = previous.history;
+      prefix = trustedHistory(previous.history);
       const previousHydrogen = previous.response.hydrogen as WireItem | undefined;
       if (typeof previousHydrogen?.session_id === "string") previousSession = previousHydrogen.session_id;
       this.repo.touchResponse(previousId, token.id);
@@ -244,6 +272,8 @@ export class ResponsesController {
     if (token.scopeServices?.length && !token.scopeServices.includes(service.id)) throw new ResponseStateError("API key does not allow this service", 403);
     const definition = parseService(service.definition);
     if (!isChatPipeline(serviceCategory(definition))) throw new ResponseStateError("Use the service's dedicated endpoint", 400);
+    // An echoed generation the history already retains is not added again.
+    const input = withoutRetainedGenerations(prefix, request.messages);
     // A continuation supplies only new input. Every outstanding client call must be resolved.
     if (prefix.length) {
       const pending = new Set<string>();
@@ -253,12 +283,12 @@ export class ResponsesController {
         // only a client-owned result resolves an outstanding client call.
         if (part.type === "tool_result" && !part.hydrogenTool) pending.delete(part.toolUseId);
       }
-      for (const message of request.messages) for (const part of message.content) if (part.type === "tool_result") {
+      for (const message of input) for (const part of message.content) if (part.type === "tool_result") {
         if (!pending.delete(part.toolUseId)) throw new ResponseStateError("Tool result does not match an outstanding client call", 400);
       }
       if (pending.size) throw new ResponseStateError("Supply results for all outstanding client tool calls before continuing", 400);
     }
-    request = buildRequest(family, { ...request.data(), messages: [...prefix, ...request.messages] });
+    request = buildRequest(family, { ...request.data(), messages: [...prefix, ...input] });
     const retainedToolInstances = new Set(request.messages.flatMap(message => message.content)
       .flatMap(part => part.type === "tool_use" && part.hydrogenTool?.instanceId ? [part.hydrogenTool.instanceId] : []));
     if (Buffer.byteLength(JSON.stringify(request.messages)) > MAX_HISTORY_CONTEXT_BYTES) throw new ResponseStateError("Response context exceeds 25 MiB", 413);
@@ -317,14 +347,19 @@ export class ResponsesController {
       // the complete canonical response before delivering its tool calls.
       const stateless = !flags.store && !conversationId;
       const lossyEphemeral = stateless && ["none", "think_tags"].includes(serviceThinkingFormat(definition));
-      const live = flags.stream && !lossyEphemeral && !bufferTools && family === "openai_responses"
-        ? liveResponseWire(service.name, envelope, emit, serviceThinkingFormat(definition)) : undefined;
+      const sealerFor = this.sealerFor(binding);
+      // The live wire starts with the first relayed event, once its generation is known.
+      let generation: Generation | undefined;
+      let live: ReturnType<typeof liveResponseWire> | undefined;
+      const relay = flags.stream && !lossyEphemeral && !bufferTools && family === "openai_responses"
+        ? (event: StreamEvent) => (live ??= liveResponseWire(service.name, envelope, emit, serviceThinkingFormat(definition), generation, sealerFor)).send(event) : undefined;
       try {
         abort.signal.throwIfAborted();
         this.repo.transition(id, token.id, "in_progress", { ...initial, status: "in_progress" });
         if (family === "openai_responses") await emit({ type: "response.in_progress", response: { ...initial, status: "in_progress" } });
-        const run = await runHostedTools(executor, request, bound, this.deps.transport, { signal: abort.signal, sessionId, config: definition.hostedTools, serverToolNamePrefix,
-          progress, onStepProgress: toolPreflightPassed, emit: flags.stream && !lossyEphemeral ? emit : undefined, onModelEvent: live?.send, thinkingFormat: serviceThinkingFormat(definition), logMaxChars: this.deps.logMaxChars,
+        const run = await runHostedTools(relay ? reportingGenerations(executor, seen => { generation = seen; }) : executor, request, bound, this.deps.transport, { signal: abort.signal, sessionId, config: definition.hostedTools, serverToolNamePrefix,
+          progress, onStepProgress: toolPreflightPassed, emit: flags.stream && !lossyEphemeral ? emit : undefined, onModelEvent: relay, thinkingFormat: serviceThinkingFormat(definition), logMaxChars: this.deps.logMaxChars,
+          replayKeys: replay?.keyring,
           onPendingToolExecution: async (call, result) => {
             // A newly marked raw wire call has no prior private saved instance
             // to claim. It retains the existing per-invocation no-retry guard.
@@ -364,7 +399,7 @@ export class ResponsesController {
         delete extra.output; delete extra.error; delete extra.incomplete_details;
         const streamed = await live?.close();
         const wire = streamed?.body ? { body: { ...streamed.body, hydrogen: extra.hydrogen }, events: streamed.terminal }
-          : await responseWire(response, family, service.name, id, extra, serviceThinkingFormat(definition));
+          : await responseWire(response, family, service.name, id, extra, serviceThinkingFormat(definition), sealerFor);
         for (const event of wire.events) if (event.type === "response.completed" || event.type === "response.incomplete") event.response = wire.body;
         abort.signal.throwIfAborted();
         output = wire.body;
@@ -372,8 +407,10 @@ export class ResponsesController {
         for (const event of wire.events) if (!terminal.includes(event)) await emit(event);
         if (job.bytes + Buffer.byteLength(JSON.stringify(terminal)) + Buffer.byteLength(JSON.stringify(output)) > 25 * 1024 * 1024) throw new ResponseStateError("Response event log exceeds 25 MiB", 413);
         abort.signal.throwIfAborted();
-        const completed = this.repo.transition(id, token.id, terminalStatus, output, run.history,
-          conversationId ? messagesToItems(run.history.slice(prefix.length)) : undefined);
+        // Unprojected bound history, stored once, apart from the sealed public output (ARCH §9.1).
+        const history = storedHistory(run.history);
+        const completed = this.repo.transition(id, token.id, terminalStatus, output, history,
+          conversationId ? messagesToItems(history.slice(prefix.length)) : undefined);
         if (completed) {
           for (const event of terminal) this.repo.addEvent(id, token.id, event);
           if (family === "anthropic") this.repo.addEvent(id, token.id, { type: "hydrogen.response.completed", response: output });
