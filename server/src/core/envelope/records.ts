@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { ContentPart } from "../ir/content";
+import { GENERATION_TURN_BYTES, type ContentPart } from "../ir/content";
 import { FAMILIES, type Family } from "../ir/params";
 import { REPLAY_PROTOCOL, type AssistantSource, type BlockBinding, type CallBinding, type PartReplay, type PartReplayKind,
   type ResponsesReplayItemKind } from "../ir/producer";
@@ -15,9 +15,8 @@ import { ENVELOPE_LIMITS, FRAGMENT_SLICE_BYTES, MAX_FRAME_PLAINTEXT_BYTES } from
 export const RECORD_SCHEMA = Object.freeze({
   VERSION: 2,
   TYPE: Object.freeze({ BLOCK: "block", END: "end", FRAGMENT: "fragment" } as const),
-  TURN_ID_BYTES: 16,
-  TURN_ID_PATTERN: /^[0-9a-f]{32}$/,
-  TURN_ID_ENCODING: "hex",
+  /** A generation id from newGenerationTurn() (core/ir/content.ts): lowercase hex. */
+  TURN_ID_PATTERN: new RegExp(`^[0-9a-f]{${GENERATION_TURN_BYTES * 2}}$`),
   HASH: "sha256",
   HASH_ENCODING: "hex",
   HASH_PATTERN: /^[0-9a-f]{64}$/,
@@ -142,11 +141,6 @@ export function utf8Length(text: string): number {
 
 export function encodeRecord(record: EnvelopeRecord): Buffer {
   return Buffer.from(canonicalJson(record), RECORD_SCHEMA.TEXT_ENCODING);
-}
-
-/** A fresh random 128-bit generation id (BlockBinding.turn). */
-export function newTurnId(): string {
-  return crypto.randomBytes(RECORD_SCHEMA.TURN_ID_BYTES).toString(RECORD_SCHEMA.TURN_ID_ENCODING);
 }
 
 /** The typed public value of an assistant part that the block digest covers

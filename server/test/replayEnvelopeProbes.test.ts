@@ -7,7 +7,8 @@ import { ReplayKeyring, canonicalBaseUrl } from "../src/security/replayKeys";
 import { createReplayEnvelope } from "../src/core/envelope/restore";
 import { EnvelopeCipher } from "../src/core/envelope/seal";
 import { ENVELOPE_LIMITS, MAX_FRAME_PLAINTEXT_BYTES, encodedFrameBytes } from "../src/core/envelope/limits";
-import { ReplayCapacityError, newTurnId } from "../src/core/envelope/records";
+import { ReplayCapacityError } from "../src/core/envelope/records";
+import { newGenerationTurn as newTurnId } from "../src/core/ir/content";
 import { isEnvelopeValue } from "../src/core/envelope/recognize";
 import { LEGACY_V1, legacyReasoningText } from "../src/core/envelope/legacy";
 
