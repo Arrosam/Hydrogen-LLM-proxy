@@ -16,7 +16,7 @@ const V = { legacy: "2023-06-01", current: "2026-10-21" } as const;
 const PRIMARY = "Anthropic API version";
 const altName = (n: number) => `Anthropic API version, alternate endpoint ${n}`;
 const EXPECTED_OPTIONS = [[V.legacy, "2023-06-01 (default)"], [V.current, "2026-10-21"]];
-const TYPE_VALUES = ["anthropic", "openai_completion", "openai_responses"];
+const TYPE_VALUES = ["anthropic", "openai_completion", "openai_responses", "google_generative_ai"];
 /** A save/test of a provider never configured with a version must not migrate it. */
 const NOT_MIGRATED = [null, V.legacy];
 
