@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import "../src/core/format";
 import { buildRequest, buildResponse, parseRequest, serializeStream } from "../src/core/format/registry";
 import { collectStream, fabricateStream } from "../src/core/ir/stream";
-import type { ContentPart } from "../src/core/ir/content";
+import { replayBinding, type ContentPart } from "../src/core/ir/content";
 import type { Family } from "../src/core/ir/params";
 import type { Request, RenderTarget } from "../src/core/ir/request";
 import type { Catalog } from "../src/catalog/catalog";
@@ -131,7 +131,8 @@ describe("HYD-TOOL-MISMATCH-FASTFAIL: equivalence, boundaries and sequential tra
     const f = fixture([blocked("first"), compatible], { reliableStreaming });
     const inv = await f.service.stream(seed().withStream(true));
     expect(inv.result.ok).toBe(true);
-    if (inv.result.ok) expect((await collectStream(inv.result.value.events)).data.content).toContainEqual({ type: "text", text: "done" });
+    if (inv.result.ok) expect((await collectStream(inv.result.value.events)).data.content).toContainEqual({ type: "text", text: "done",
+      binding: replayBinding(undefined, { kind: "responses_item", itemKind: "message", itemId: expect.stringMatching(/^msg-[0-9a-f]{32}$/), group: 0 }) });
     expect(f.requests.map(request => request.provider)).toEqual(["compatible"]);
     expect(f.adapters).toHaveLength(0); expect(vi.getTimerCount()).toBe(0);
   });

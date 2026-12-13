@@ -11,6 +11,9 @@ const wire = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
 const message = (text: string, type = "output_text", id = "msg1") => ({ type: "message", id, role: "assistant", content: [{ type, ...(type === "refusal" ? { refusal: text } : { text }) }] });
 const complete = (output: unknown[]) => ({ type: "response.completed", response: { id: "r1", status: "completed", model: "m", output } });
 const read = async (frames: unknown[]) => (await collectStream(parseStream("openai_responses", source(frames.map(wire))))).data;
+/** C7 pending binding of a collected Responses output item (ruling 4). */
+const itemBinding = (itemKind: string, itemId: string, group = 0, extra: Record<string, unknown> = {}) =>
+  replayBinding(undefined, { kind: "responses_item", itemKind, itemId, group, ...extra } as Parameters<typeof replayBinding>[1]);
 
 describe("Responses terminal content recovery", () => {
   it("restores tool calls and thinking carried only by response.completed", async () => {
@@ -20,8 +23,9 @@ describe("Responses terminal content recovery", () => {
     ])]);
     expect(data.stopReason).toBe("tool_use");
     expect(data.content).toEqual([
-      { type: "reasoning", origin: "openai_responses", itemId: "rs1", text: "thought", signature: "sig" },
-      { type: "tool_use", id: "c1", name: "lookup", input: { q: "hello" } },
+      { type: "reasoning", origin: "openai_responses", itemId: "rs1", text: "thought", signature: "sig",
+        binding: itemBinding("reasoning", "rs1", 0, { encryptedContent: "sig", summary: [{ type: "summary_text", text: "thought" }] }) },
+      { type: "tool_use", id: "c1", name: "lookup", input: { q: "hello" }, binding: itemBinding("function_call", "fc1", 1) },
     ]);
   });
   it("fills missing tool arguments and does not replay the terminal tool call", async () => {
@@ -31,14 +35,14 @@ describe("Responses terminal content recovery", () => {
       { type: "response.function_call_arguments.delta", item_id: "fc1", delta: '{"q":' },
       { type: "response.output_item.done", item: tool }, complete([tool]),
     ]);
-    expect(data.content).toEqual([{ type: "tool_use", id: "c1", name: "lookup", input: { q: "hello" } }]);
+    expect(data.content).toEqual([{ type: "tool_use", id: "c1", name: "lookup", input: { q: "hello" }, binding: itemBinding("function_call", "fc1") }]);
   });
   it.each(["text.done", "item.done", "completed"])("recovers an answer carried only by %s", async location => {
     const text = "The answer is here.";
     const frames = location === "text.done" ? [{ type: "response.output_text.done", item_id: "msg1", content_index: 0, text }]
       : location === "item.done" ? [{ type: "response.output_item.done", output_index: 0, item: message(text) }] : [];
     const data = await read([...frames, complete([message(text)])]);
-    expect(data.content).toEqual([{ type: "text", text }]);
+    expect(data.content).toEqual([{ type: "text", text, binding: itemBinding("message", "msg1") }]);
   });
   it("fills a missing suffix exactly once across all snapshots", async () => {
     const data = await read([
@@ -47,13 +51,18 @@ describe("Responses terminal content recovery", () => {
       { type: "response.output_item.done", output_index: 0, item: message("Hello world") },
       complete([message("Hello world")]),
     ]);
-    expect(data.content).toEqual([{ type: "text", text: "Hello world" }]);
+    expect(data.content).toEqual([{ type: "text", text: "Hello world", binding: itemBinding("message", "msg1") }]);
   });
   it("preserves every content part when only one streamed deltas", async () => {
     const item = message("first");
     item.content.push({ type: "output_text", text: "second" });
     const data = await read([{ type: "response.output_text.delta", item_id: "msg1", content_index: 0, delta: "first" }, complete([item, message("third", "output_text", "msg2")])]);
-    expect(data.content).toEqual([{ type: "text", text: "firstsecondthird" }]);
+    // Intended change per ARCH 5.3 (manager decision): one text part per message id.
+    expect(data.content).toEqual([
+      { type: "text", text: "firstsecond", binding: itemBinding("message", "msg1") },
+      { type: "text", text: "third", binding: itemBinding("message", "msg2", 1) },
+    ]);
+    expect(data.content.map(part => part.type === "text" ? part.text : "").join("")).toBe("firstsecondthird");
   });
   it.each([true, false])("preserves refusal text (deltas: %s)", async deltas => {
     const refusal = "I cannot help with that request.";
@@ -62,7 +71,7 @@ describe("Responses terminal content recovery", () => {
       { type: "response.refusal.done", item_id: "msg1", content_index: 0, refusal },
       complete([message(refusal, "refusal")]),
     ]);
-    expect(data.content).toEqual([{ type: "text", text: refusal }]);
+    expect(data.content).toEqual([{ type: "text", text: refusal, binding: itemBinding("message", "msg1") }]);
   });
 });
 
