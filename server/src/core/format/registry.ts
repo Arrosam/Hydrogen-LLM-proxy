@@ -4,7 +4,7 @@ import type { AnthropicVersion } from "./anthropicVersion";
 import type { ParseOptions, Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
 import { BlockAccumulator, type BoundBlock, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
-import { isPendingBinding, type ContentPart, type Message } from "../ir/content";
+import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../ir/content";
 import type { CarrierRef, EnvelopeBinding } from "../envelope/types";
 import type { ReplayEnvelope, RestoreReport } from "../envelope/restore";
 import { guardToolArguments } from "../ir/toolArguments";
@@ -93,11 +93,13 @@ export interface ParsedClientRequest {
 export function parseClientRequest(family: Family, body: Record<string, unknown>, version?: AnthropicVersion,
   replay?: IngressReplay): ParsedClientRequest {
   const carriers: CarrierRef[] = [];
-  const parsed = requestClass(family).parse(body, version, { carriers });
-  const request = buildRequest(family, { ...parsed.data(), messages: withoutReservedIds(parsed.messages) });
-  if (!replay) return { request };
-  const { messages, report } = replay.envelope.restoreWithReport(request.messages, carriers, replay.binding);
-  return { request: buildRequest(family, { ...request.data(), messages }), restore: report };
+  // Restore runs on the raw wire messages the carrier runs count, before any
+  // same-role merge (ARCH §2.6); normalization follows.
+  const parsed = requestClass(family).parse(body, version, { carriers, raw: true });
+  const raw = withoutReservedIds(parsed.messages);
+  const restored = replay ? replay.envelope.restoreWithReport(raw, carriers, replay.binding) : undefined;
+  const request = buildRequest(family, { ...parsed.data(), messages: normalizeMessages(restored?.messages ?? raw) });
+  return restored ? { request, restore: restored.report } : { request };
 }
 
 /** Deterministic short tool id for a reserved `hy2_` one (ARCH §0.2, §11.4):

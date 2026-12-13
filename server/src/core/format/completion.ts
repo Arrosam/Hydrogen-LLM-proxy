@@ -4,14 +4,13 @@ import { CHAT_REASONING_FIELDS, type ChatReasoningField } from "../context/polic
 import { ENVELOPE_MARKERS } from "../envelope/markers";
 import { isEnvelopeValue } from "../envelope/recognize";
 import type { ClientReplaySealer } from "../envelope/types";
-import type { ParseOptions } from "../ir/request";
+import { parsedMessages, type ParseOptions } from "../ir/request";
 import { providerErrorEvent } from "../upstream/providerError";
 import type { RenderTarget } from "../ir/request";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   CarrierRuns,
   isRedactedReasoning,
-  normalizeMessages,
   stampedBinding,
   textOf,
   toolArgumentsText,
@@ -737,7 +736,7 @@ export class OpenAICompletionRequest extends WireRequest {
       system: systemChunks.length ? systemChunks.join("\n\n") : undefined,
       // Reasoning is NOT stripped here: what a target may be sent back is the
       // egress family's rule, applied in render().
-      messages: normalizeMessages(messages),
+      messages: parsedMessages(messages, opts),
       tools: parseTools(body.tools),
       toolChoice: parseOpenAiToolChoice(body.tool_choice, "openai_completion", chatToolChoiceName),
       params: parseParams(body),

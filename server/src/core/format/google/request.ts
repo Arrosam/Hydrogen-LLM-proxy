@@ -5,11 +5,11 @@
 // Copyright (c) 2026 DeepSeek). Modified for Hydrogen. See THIRD_PARTY_NOTICES.md.
 import { genId } from "../../../util/ids";
 import {
-  CarrierRuns, isRedactedReasoning, normalizeMessages, textOf,
+  CarrierRuns, isRedactedReasoning, textOf,
   type ContentPart, type FileSource, type ImagePart, type Message, type Tool, type ToolChoice, type ToolResultPart, type ToolUsePart,
 } from "../../ir/content";
 import type { GenerationParams, ResponseFormat } from "../../ir/params";
-import type { ParseOptions, RenderTarget } from "../../ir/request";
+import { parsedMessages, type ParseOptions, type RenderTarget } from "../../ir/request";
 import type { AnthropicVersion } from "../anthropicVersion";
 import { isAnthropicPrewarm } from "../anthropicVersion";
 import { isEnvelopeValue } from "../../envelope/recognize";
@@ -464,7 +464,7 @@ export class GoogleRequest extends WireRequest {
     return new GoogleRequest({
       requestedService: service.startsWith(GOOGLE_REQUEST.MODEL_PREFIX) ? service.slice(GOOGLE_REQUEST.MODEL_PREFIX.length) : service,
       system: systemText(body.systemInstruction),
-      messages: normalizeMessages(messages),
+      messages: parsedMessages(messages, opts),
       tools: parseTools(body.tools),
       toolChoice: parseToolConfig(body.toolConfig),
       params: parseParams(body),

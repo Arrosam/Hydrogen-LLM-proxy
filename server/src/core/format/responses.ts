@@ -1,12 +1,11 @@
 import { providerErrorEvent } from "../upstream/providerError";
-import type { ParseOptions, RenderTarget } from "../ir/request";
+import { parsedMessages, type ParseOptions, type RenderTarget } from "../ir/request";
 import type { PartReplay, ResponsesReplayItemKind } from "../ir/producer";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   CarrierRuns,
   isRedactedReasoning,
   stampedBinding,
-  normalizeMessages,
   stripStaleReasoning,
   textOf,
   toolArgumentsText,
@@ -650,7 +649,7 @@ export class OpenAIResponsesRequest extends WireRequest {
       // egress family's rule, applied at render time (this family and the
       // Anthropic renderer both replay it; stale tool-less turns are shed by
       // stripStaleReasoning in the renderers that call it).
-      messages: normalizeMessages(messages),
+      messages: parsedMessages(messages, opts),
       tools: parseTools(body.tools),
       toolChoice: parseOpenAiToolChoice(body.tool_choice, "openai_responses", responsesToolChoiceName),
       params: parseParams(body),
