@@ -27,7 +27,7 @@ import type { AttemptFailure } from "../execution/steps";
 import { validateServerToolInput } from "../execution/serverTools";
 import type { StreamValue } from "../execution/outcome";
 import { isChatPipeline, serviceCategory, serviceThinkingFormat } from "../execution/definition";
-import { withThinkingFormat, type ThinkingFormat } from "../core/ir/thinkingFormat";
+import { clientThinkingFormat, withThinkingFormat, type ClientPresentation, type ThinkingFormat } from "../core/ir/thinkingFormat";
 import { requireThinkingReplay, thinkingReplayError, ThinkingReplayError } from "../core/ir/thinkingReplay";
 import { requireClientToken } from "../auth/tokenAuth";
 import { genId } from "../util/ids";
@@ -116,7 +116,10 @@ interface RequestCtx {
   framing: StreamFraming;
   /** Google `includeThoughts` (ARCH §5.4): false hides readable thought parts
    * from this client; their sealed records still travel. */
-  presentation: { includeThoughts?: boolean };
+  presentation: ClientPresentation;
+  /** What this client is shown: the service format unless the client itself
+   * suppressed readable thoughts (ARCH §6.4). Replay checks use `thinkingFormat`. */
+  presentedFormat: ThinkingFormat;
 }
 
 /**
@@ -343,7 +346,7 @@ export class ProxyController {
   private renderClientBody(ctx: RequestCtx, captured: Response, presented: Response): { body: Record<string, unknown> } | { error: string; status: number } {
     const generation = this.sealerFor(ctx, responseGeneration(captured.content));
     const sealer = generation && presentedSealer(generation, captured, presented);
-    try { return { body: presented.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.thinkingFormat, ...ctx.presentation, ...(sealer ? { sealer } : {}) }) }; }
+    try { return { body: presented.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.presentedFormat, ...ctx.presentation, ...(sealer ? { sealer } : {}) }) }; }
     catch (error) {
       if (!(error instanceof ReplayCapacityError)) throw error;
       return { error: ReplayCapacityError.MESSAGE, status: PROXY_REPLAY.CAPACITY_STATUS };
@@ -464,7 +467,7 @@ export class ProxyController {
 
     const presentation = request.params.includeThoughts === undefined ? {} : { includeThoughts: request.params.includeThoughts };
     const ctx: RequestCtx = { traceId, token, service, serviceName, http, started, ingress, thinkingFormat, binding,
-      framing: options.framing ?? STREAM_FRAMING.SSE, presentation };
+      framing: options.framing ?? STREAM_FRAMING.SSE, presentation, presentedFormat: clientThinkingFormat(thinkingFormat, presentation) };
     // Register the request for real-time progress monitoring.
     this.deps.activeRequests.start({ traceId, tokenId: token.id, serviceId: service.id, serviceName, ingress, streaming: request.stream });
     try {
@@ -538,7 +541,7 @@ export class ProxyController {
       // its next turn. Reject incompatible presentation before shaping, rather
       // than silently falling back to original and leaking hidden thinking.
       const replayError = thinkingReplayError(value.response.content, thinkingFormat, value.family);
-      const shapedResponse = replayError ? value.response : value.response.withThinkingFormat(thinkingFormat);
+      const shapedResponse = replayError ? value.response : value.response.withThinkingFormat(ctx.presentedFormat);
       const answerError = replayError ?? missingAnswerFor(request, value.response) ??
         missingAnswerFor(request, shapedResponse);
       const rendered = answerError ? undefined : this.renderClientBody(ctx, value.response, shapedResponse);
@@ -717,7 +720,7 @@ export class ProxyController {
   private async relay(reply: FastifyReply, ctx: RequestCtx, value: StreamValue, o: { attempts: number; attemptPath: unknown; committed?: boolean }): Promise<void> {
     const acc: StreamAccumulator = newAccumulator();
     const generation = generationOf(value);
-    const delivery = generationDelivery({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat, ...ctx.presentation }, generation, g => this.sealerFor(ctx, g));
+    const delivery = generationDelivery({ model: ctx.serviceName, thinkingFormat: ctx.presentedFormat, ...ctx.presentation }, generation, g => this.sealerFor(ctx, g));
     // The generation's blocks are captured before any presentation filter, so
     // reasoning the client does not see is still sealed for its producer.
     // Reasoning dropped for a disabled thinking level is not part of the
@@ -727,7 +730,7 @@ export class ProxyController {
     // Shaped BEFORE the tap, so the log records the copy the client actually
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.
-    const shaped = withThinkingFormat(events, ctx.thinkingFormat);
+    const shaped = withThinkingFormat(events, ctx.presentedFormat);
     const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), delivery.ctx, generation?.calls, ctx.framing);
 
     // Capture the upstream body now and drop it. The log row for a stream is
