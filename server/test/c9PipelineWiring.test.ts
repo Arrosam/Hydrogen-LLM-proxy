@@ -17,6 +17,14 @@ import { ReplayKeyring } from "../src/security/replayKeys";
 import type { Catalog } from "../src/catalog/catalog";
 import type { Transport } from "../src/core/upstream/transport";
 import type { Family } from "../src/core/ir/params";
+import { parseStream, PublicCallIds, serializeStream } from "../src/core/format/registry";
+import { withoutReasoning } from "../src/core/ir/stream";
+import { newGenerationTurn } from "../src/core/ir/content";
+import { generationDelivery } from "../src/transport/responseWire";
+import { ReplayHarness } from "./fixtures/rewrite/harness";
+import { CLIENTS } from "./fixtures/rewrite/clients";
+import { RAW, TEXT } from "./fixtures/rewrite/constants";
+import { byteChunks, TURNS, UPSTREAMS } from "./fixtures/rewrite/upstreams";
 
 type Json = Record<string, any>;
 
@@ -183,4 +191,53 @@ describe("C9 boundaries", () => {
   ])("Google error envelopes map to their HTTP status (%#)", (body, status) => {
     expect(providerFailure(body).status).toBe(status);
   });
+});
+describe("C9 live relay: reasoning hidden by presentation is still sealed (ARCH O8)", () => {
+  const drain = async (stream: AsyncIterable<string>): Promise<string> => { let out = ""; for await (const s of stream) out += s; return out; };
+
+  /** One live relay of the scripted Anthropic turn to `client`, optionally
+   * behind the presentation filter that hides all reasoning. */
+  async function relay(client: Family, hide: boolean) {
+    const h = new ReplayHarness();
+    const target = h.target("anthropic");
+    const first = h.ingest(client, CLIENTS[client].request([{ kind: "user", text: TEXT.PROMPT }]));
+    const { projected } = await h.egress(first.data, target);
+    const source = await h.capture(target, projected);
+    const generation = { source, turn: newGenerationTurn(), calls: new PublicCallIds() };
+    const delivery = generationDelivery({ model: "svc" }, generation, g => h.envelope.createSealer(h.binding, g.source, g.turn));
+    const upstream = UPSTREAMS.anthropic.sse(UPSTREAMS.anthropic.response(TURNS.FIRST));
+    // The presentation filter runs after the tap, exactly as the proxy relay does.
+    const tapped = delivery.observe(parseStream("anthropic", byteChunks(upstream)));
+    const wire = await drain(serializeStream(client, hide ? withoutReasoning(tapped) : tapped, delivery.ctx, generation.calls));
+    return { h, target, wire };
+  }
+
+  it("openai_responses client: the hidden reasoning's records are still delivered (same carrier count as unfiltered)", async () => {
+    const count = async (hide: boolean) => {
+      const { wire } = await relay("openai_responses", hide);
+      expect(wire).not.toContain(RAW.ANTHROPIC_SIG_1);
+      return CLIENTS.openai_responses.view(CLIENTS.openai_responses.assemble(wire)).carriers.length;
+    };
+    expect(await count(true)).toBe(await count(false));
+  });
+
+  // Responses is covered above by carrier count only: its echo does not restore
+  // even without a filter at this commit (restore reports the values as ignored).
+  for (const client of ["anthropic", "openai_completion", "google_generative_ai"] as const) {
+    it(`${client} client: the relay hides the thinking, the next turn restores it natively for its producer`, async () => {
+      const { h, target, wire } = await relay(client, true);
+      expect(wire).not.toContain(TEXT.THINKING_1);
+      expect(wire).not.toContain(RAW.ANTHROPIC_SIG_1);
+      expect(wire).not.toContain(RAW.ANTHROPIC_REDACTED);
+
+      const received = { family: client, body: CLIENTS[client].assemble(wire) };
+      const results = CLIENTS[client].toolCalls(received).map(call => ({ id: call.id, name: call.name, output: TEXT.TOOL_RESULT_1 }));
+      const second = h.ingest(client, CLIENTS[client].request([{ kind: "user", text: TEXT.PROMPT }, { kind: "assistant", received },
+        ...(results.length ? [{ kind: "results" as const, results }] : [{ kind: "user" as const, text: TEXT.FOLLOW_UP }])]));
+      const body = JSON.stringify((await h.egress(second.data, target)).body);
+      expect(body).toContain(RAW.ANTHROPIC_SIG_1);
+      expect(body).toContain(TEXT.THINKING_1);
+      expect(body).toContain(RAW.ANTHROPIC_REDACTED);
+    });
+  }
 });
