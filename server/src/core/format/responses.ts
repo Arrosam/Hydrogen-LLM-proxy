@@ -580,10 +580,11 @@ export class OpenAIResponsesRequest extends WireRequest {
           if (role === "system" || role === "developer") {
             const text = textOf(parts);
             if (text) systemChunks.push(text);
-          } else if (parts.length) {
-            if (role === "assistant") pushAssistant(parts);
-            else messages.push({ role: "user", content: parts });
-          }
+          } else if (role === "assistant") {
+            // Even an empty assistant item is a raw assistant message: it holds
+            // its run position like every other assistant-side item.
+            pushAssistant(parts);
+          } else if (parts.length) messages.push({ role: "user", content: parts });
         } else if (type === "function_call") {
           const parsed = safeJsonParse(item.arguments);
           pushAssistant([{

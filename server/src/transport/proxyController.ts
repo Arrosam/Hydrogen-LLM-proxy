@@ -27,7 +27,7 @@ import type { AttemptFailure } from "../execution/steps";
 import { validateServerToolInput } from "../execution/serverTools";
 import type { StreamValue } from "../execution/outcome";
 import { isChatPipeline, serviceCategory, serviceThinkingFormat } from "../execution/definition";
-import { clientThinkingFormat, withThinkingFormat, type ClientPresentation, type ThinkingFormat } from "../core/ir/thinkingFormat";
+import { clientThinkingFormat, thinkTagsText, withThinkingFormat, type ClientPresentation, type ThinkingFormat } from "../core/ir/thinkingFormat";
 import { requireThinkingReplay, thinkingReplayError, ThinkingReplayError } from "../core/ir/thinkingReplay";
 import { requireClientToken } from "../auth/tokenAuth";
 import { genId } from "../util/ids";
@@ -53,7 +53,8 @@ export const PROXY_REPLAY = Object.freeze({
 export function proxyReplay(masterKey: Buffer | undefined): ProxyReplay | undefined {
   if (!masterKey) return undefined;
   const keyring = new ReplayKeyring(masterKey);
-  return { keyring, envelope: createReplayEnvelope(keyring) };
+  // An unedited echo of a think_tags presentation restores (ARCH §6.4).
+  return { keyring, envelope: createReplayEnvelope(keyring, [thinkTagsText]) };
 }
 
 /** What a route decides instead of the body (Google ingress, ARCH §8.1): the
@@ -724,9 +725,11 @@ export class ProxyController {
     // The generation's blocks are captured before any presentation filter, so
     // reasoning the client does not see is still sealed for its producer.
     // Reasoning dropped for a disabled thinking level is not part of the
-    // generation (as on the buffered path): it is removed before capture.
-    const checked = requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family));
-    const events = delivery.observe(value.dropReasoning ? withoutReasoning(checked) : checked);
+    // generation (as on the buffered path): it is discarded first, before the
+    // replay-required check and capture, so identical settings succeed alike
+    // buffered and streamed; presentation-only suppression still follows capture.
+    const kept = value.dropReasoning ? withoutReasoning(value.events) : value.events;
+    const events = delivery.observe(requireAnswer(requireThinkingReplay(kept, ctx.thinkingFormat, value.family)));
     // Shaped BEFORE the tap, so the log records the copy the client actually
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.

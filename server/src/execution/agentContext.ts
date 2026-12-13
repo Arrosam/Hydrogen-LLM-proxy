@@ -3,7 +3,7 @@ import type { Request, RequestData } from "../core/ir/request";
 import type { Response } from "../core/ir/response";
 import {
   textOf,
-  normalizeMessages,
+  normalizeHistory,
   type ContentPart,
   type ImagePart,
   type Message,
@@ -124,7 +124,7 @@ function appendToolReference(system: string | undefined, tools: Tool[]): string 
 function normalizeStageMessages(messages: Message[]): Message[] {
   // Native Anthropic boundaries (including empty turns) must survive stages,
   // just as they do at ingress; the shared normalizer owns that distinction.
-  return normalizeMessages(messages);
+  return normalizeHistory(messages);
 }
 
 /**

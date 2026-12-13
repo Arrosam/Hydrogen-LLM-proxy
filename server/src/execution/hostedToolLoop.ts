@@ -44,6 +44,20 @@ export function publicModelEvent(event: StreamEvent): PublicModelEvent | undefin
     default: return undefined;
   }
 }
+/** Hosted trace events that name the model's call. */
+const MODEL_CALL_EVENTS: ReadonlySet<string> = new Set(["hydrogen.tool.started", "hydrogen.tool.completed"]);
+
+/**
+ * A hosted trace event as a client may see it (ARCH §6.3, §6.6): the model's
+ * call is named by its public handle, as in {@link publicModelEvent}, never by
+ * its native id. The loop itself, its receipts and private history keep the
+ * native id; only the public boundary (stream events, response traces) maps it.
+ */
+export function publicHostedEvent(event: HostedEvent): HostedEvent {
+  return MODEL_CALL_EVENTS.has(event.type) && typeof event.model_call_id === "string"
+    ? { ...event, model_call_id: publicCallId(event.model_call_id) } : event;
+}
+
 export interface HostedContext {
   logMaxChars?: () => number;
   thinkingFormat?: ThinkingFormat;

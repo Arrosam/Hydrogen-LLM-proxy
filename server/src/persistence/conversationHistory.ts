@@ -1,5 +1,5 @@
 import { buildRequest, buildResponse, parseClientRequest, type IngressReplay } from "../core/format/registry";
-import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../core/ir/content";
+import { isPendingBinding, normalizeHistory, type ContentPart, type Message } from "../core/ir/content";
 import { ZERO_USAGE } from "../core/ir/usage";
 import { LEGACY_V1 } from "../core/envelope/legacy";
 import { applyThinkingFormat, type ThinkingFormat } from "../core/ir/thinkingFormat";
@@ -165,7 +165,7 @@ export function historyMessages(items: HistoryItem[], replay?: IngressReplay): M
     else legacy.push(item);
   }
   flush();
-  return normalizeMessages(trustedHistory(messages));
+  return normalizeHistory(trustedHistory(messages));
 }
 
 /** History as stored after a turn: each client call keeps the public handle its

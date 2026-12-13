@@ -43,6 +43,12 @@ export interface ClientReplaySealer {
   finish(retainedOrdinals: readonly number[]): readonly string[];
 }
 
+/** The deterministic public spelling in which a lossy presentation inlined one
+ * block of authenticated readable reasoning into the answer text (ARCH §6.4,
+ * `think_tags`). The reader reconstructs exactly this spelling from the sealed
+ * text; it never parses or trusts the client's copy. */
+export type InlinedReasoning = (text: string) => string;
+
 /** Creates the generation-scoped sealer (one per generation). */
 export type CreateSealer = (binding: EnvelopeBinding, source: AssistantSource, turn: string) => ClientReplaySealer;
 

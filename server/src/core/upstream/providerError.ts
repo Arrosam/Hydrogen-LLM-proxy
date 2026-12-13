@@ -18,6 +18,9 @@ export interface ProviderFailure {
 /** Reflection of upstream text (ARCH §6.6, §7). */
 export const UPSTREAM_TEXT_REDACTION = Object.freeze({
   MIN_TOKEN_CHARS: 20,
+  /** A run this long is masked even without digits: longer than natural-language
+   * words, so a letters-only provider-invented value is caught too. */
+  MIN_UNMIXED_TOKEN_CHARS: 32,
   TOKEN_CHARS: "A-Za-z0-9+/=",
   LETTER: /[A-Za-z]/,
   DIGIT: /[0-9]/,
@@ -30,12 +33,14 @@ const OPAQUE_TOKEN = new RegExp(`[${UPSTREAM_TEXT_REDACTION.TOKEN_CHARS}]{${UPST
 
 /** Defense in depth only: an opaque-looking token -- a run of base64 characters
  * long enough to be a signature, encrypted content, key or id and mixing
- * letters with digits -- is masked. It is not the boundary: it cannot recognize
- * every private value (a letters-only one passes), so the values Hydrogen holds
+ * letters with digits, or longer than any natural-language word -- is masked.
+ * It is not the boundary: it cannot recognize every private value a provider
+ * may invent (a short letters-only one passes), so the values Hydrogen holds
  * are removed by exact value first ({@link PrivateValues}). */
 export function sanitizeUpstreamText(text: string): string {
   const r = UPSTREAM_TEXT_REDACTION;
-  return text.replace(OPAQUE_TOKEN, token => r.LETTER.test(token) && r.DIGIT.test(token) ? r.REPLACEMENT : token);
+  return text.replace(OPAQUE_TOKEN, token =>
+    token.length >= r.MIN_UNMIXED_TOKEN_CHARS || r.LETTER.test(token) && r.DIGIT.test(token) ? r.REPLACEMENT : token);
 }
 
 /**

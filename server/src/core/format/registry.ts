@@ -4,7 +4,7 @@ import type { AnthropicVersion } from "./anthropicVersion";
 import type { ParseOptions, Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
 import { BlockAccumulator, type BoundBlock, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
-import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../ir/content";
+import { isPendingBinding, normalizeHistory, type ContentPart, type Message } from "../ir/content";
 import type { CarrierRef, EnvelopeBinding } from "../envelope/types";
 import type { ReplayEnvelope, RestoreReport } from "../envelope/restore";
 import { guardToolArguments } from "../ir/toolArguments";
@@ -98,7 +98,7 @@ export function parseClientRequest(family: Family, body: Record<string, unknown>
   const parsed = requestClass(family).parse(body, version, { carriers, raw: true });
   const raw = withoutReservedIds(parsed.messages);
   const restored = replay ? replay.envelope.restoreWithReport(raw, carriers, replay.binding) : undefined;
-  const request = buildRequest(family, { ...parsed.data(), messages: normalizeMessages(restored?.messages ?? raw) });
+  const request = buildRequest(family, { ...parsed.data(), messages: normalizeHistory(restored?.messages ?? raw) });
   return restored ? { request, restore: restored.report } : { request };
 }
 
