@@ -36,7 +36,15 @@ export interface ResponseClass {
   parse(body: Record<string, unknown>): Response;
   parseStream(readable: AsyncIterable<Buffer | string>): AsyncGenerator<StreamEvent>;
   serializeStream(events: AsyncGenerator<StreamEvent>, ctx: StreamContext): AsyncGenerator<string>;
+  /** Google's default chunked JSON-array client stream (ARCH §8.1); only a
+   * family that has one implements it. */
+  serializeJsonArrayStream?(events: AsyncGenerator<StreamEvent>, ctx: StreamContext): AsyncGenerator<string>;
 }
+
+/** How a client stream is framed on the wire (ARCH §8.1): SSE for every
+ * protocol, or Google's chunked JSON array (`:streamGenerateContent` without `alt=sse`). */
+export const STREAM_FRAMING = Object.freeze({ SSE: "sse", JSON_ARRAY: "json_array" } as const);
+export type StreamFraming = typeof STREAM_FRAMING[keyof typeof STREAM_FRAMING];
 
 const requestClasses: Partial<Record<Family, RequestClass>> = {};
 const responseClasses: Partial<Record<Family, ResponseClass>> = {};
@@ -220,7 +228,8 @@ export function parseStream(family: Family, readable: AsyncIterable<Buffer | str
   return guardToolArguments(responseClass(family).parseStream(readable));
 }
 
-/** Serialize canonical events into a client SSE stream (of `family`). With a
+/** Serialize canonical events into a client stream (of `family`; SSE unless
+ * `framing` selects Google's JSON array). With a
  * generation context (`ctx.blocks`) client calls show public handles, like a
  * stamped buffered render; `calls` seeds the natives of a fabricated stream. */
 export function serializeStream(
@@ -228,7 +237,17 @@ export function serializeStream(
   events: AsyncGenerator<StreamEvent>,
   ctx: StreamContext,
   calls: PublicCallIds = new PublicCallIds(),
+  framing: StreamFraming = STREAM_FRAMING.SSE,
 ): AsyncGenerator<string> {
-  if (!ctx.blocks) return responseClass(family).serializeStream(events, ctx);
-  return responseClass(family).serializeStream(publicEvents(events, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
+  const serialize = streamSerializer(family, framing);
+  if (!ctx.blocks) return serialize(events, ctx);
+  return serialize(publicEvents(events, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
+}
+
+/** The one framing selection point: a family without the requested framing fails explicitly. */
+function streamSerializer(family: Family, framing: StreamFraming): ResponseClass["serializeStream"] {
+  const c = responseClass(family);
+  if (framing === STREAM_FRAMING.SSE) return c.serializeStream.bind(c);
+  if (!c.serializeJsonArrayStream) throw new Error(`no ${framing} stream format registered for "${family}"`);
+  return c.serializeJsonArrayStream.bind(c);
 }
