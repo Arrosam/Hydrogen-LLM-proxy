@@ -8,6 +8,7 @@ import { parseRequest, parseResponse, parseStream } from "../src/core/format";
 import type { Family } from "../src/core/format/family";
 import type { Request } from "../src/core/ir/request";
 import type { ThinkingFormat } from "../src/core/ir/thinkingFormat";
+import { replayBinding } from "../src/core/ir/content";
 import { fabricateStream } from "../src/core/ir/stream";
 import { THINKING_REPLAY_ERROR } from "../src/core/ir/thinkingReplay";
 import { openDatabase, type OpenedDatabase } from "../src/db";
@@ -238,7 +239,7 @@ describe("stateful continuation and hosted execution stay canonical", () => {
     style = "plain"; hasTool = false;
     const next = await app.inject({ method: "POST", url: "/v1/responses", headers: headers(), payload: { model: format, previous_response_id: first.json().id, input: [{ type: "function_call_output", call_id: "call1", output: "found" }] } });
     expect(next.statusCode).toBe(200);
-    expect(requests[1].messages.flatMap(m => m.content)).toContainEqual({ type: "reasoning", origin: "anthropic", text: THOUGHT, signature: SIGNATURE });
+    expect(requests[1].messages.flatMap(m => m.content)).toContainEqual({ type: "reasoning", origin: "anthropic", text: THOUGHT, signature: SIGNATURE, binding: replayBinding(undefined, { kind: "anthropic_signature", signature: SIGNATURE }) });
   });
 
   it("hosted tools still hide process thinking while replaying signed originals", async () => {
@@ -262,7 +263,7 @@ describe("stateful continuation and hosted execution stay canonical", () => {
     const run = await runHostedTools(executor, seed, [tool], transport, { sessionId: "session", thinkingFormat: "none", config: HostedToolOptionsSchema.parse({ streamMode: "all" }), emit: async ev => { events.push(ev); } });
     expect(run.value.response.text()).toBe("answer");
     expect(JSON.stringify(events)).not.toContain(THOUGHT);
-    expect(requests[1].messages.flatMap(m => m.content)).toContainEqual({ type: "reasoning", origin: "anthropic", text: THOUGHT, signature: SIGNATURE });
+    expect(requests[1].messages.flatMap(m => m.content)).toContainEqual({ type: "reasoning", origin: "anthropic", text: THOUGHT, signature: SIGNATURE, binding: replayBinding(undefined, { kind: "anthropic_signature", signature: SIGNATURE }) });
     expect(transport.postStream).toHaveBeenCalledTimes(1);
     expect(requests[0].tools?.map(declaration => declaration.name)).toEqual([`${DEFAULT_SERVER_TOOL_NAME_PREFIX}lookup`]);
     expect(requests[1].messages.flatMap(m => m.content)).toContainEqual(expect.objectContaining({ type: "tool_use", id: "call1", name: `${DEFAULT_SERVER_TOOL_NAME_PREFIX}lookup` }));

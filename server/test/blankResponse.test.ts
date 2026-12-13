@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AnthropicRequest, OpenAICompletionRequest, OpenAIResponsesRequest, parseStream } from "../src/core/format";
 import { collectStream, type StreamEvent } from "../src/core/ir/stream";
 import { applyThinkingFormat, withThinkingFormat, decodeThinking, decodeThinkingStream } from "../src/core/ir/thinkingFormat";
+import { replayBinding } from "../src/core/ir/content";
 import type { Transport } from "../src/core/upstream/transport";
 import { missingAnswerReason, requireAnswer } from "../src/core/ir/answer";
 
@@ -83,7 +84,7 @@ it("retains text and thinking delivered in Anthropic block_start", async () => {
     { type: "message_delta", delta: { stop_reason: "end_turn" } }, { type: "message_stop" },
   ];
   const { data } = await collectStream(parseStream("anthropic", source(frames.map(wire))));
-  expect(data.content).toEqual([{ type: "reasoning", text: "thought", signature: "sig", origin: "anthropic", itemId: undefined }, { type: "text", text: "Hello world" }]);
+  expect(data.content).toEqual([{ type: "reasoning", text: "thought", signature: "sig", origin: "anthropic", itemId: undefined, binding: replayBinding(undefined, { kind: "anthropic_signature", signature: "sig" }) }, { type: "text", text: "Hello world" }]);
 });
 
 describe("thinking format must not swallow the answer", () => {

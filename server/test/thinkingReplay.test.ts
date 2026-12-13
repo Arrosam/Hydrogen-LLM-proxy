@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildResponse, parseRequest, parseResponse, parseStream, serializeStream } from "../src/core/format";
-import type { ContentPart } from "../src/core/ir/content";
+import { replayBinding, type ContentPart } from "../src/core/ir/content";
 import { collectStream, type StreamEvent } from "../src/core/ir/stream";
 import { withThinkingFormat } from "../src/core/ir/thinkingFormat";
 import { requireThinkingReplay, thinkingReplayError, ThinkingReplayError, THINKING_REPLAY_ERROR } from "../src/core/ir/thinkingReplay";
@@ -63,7 +63,7 @@ describe("stateless reasoning replay safety", () => {
     const wire = serializeStream("anthropic", withThinkingFormat(guarded, format), { model: "svc", thinkingFormat: format });
     const replay = await collectStream(parseStream("anthropic", wire));
     expect(replay.incomplete).toBe(false);
-    expect(replay.data.content).toContainEqual({ type: "reasoning", text: THOUGHT, origin: "anthropic", signature: SIGNATURE, itemId: undefined });
+    expect(replay.data.content).toContainEqual({ type: "reasoning", text: THOUGHT, origin: "anthropic", signature: SIGNATURE, itemId: undefined, binding: replayBinding(undefined, { kind: "anthropic_signature", signature: SIGNATURE }) });
     // The collected client stream is turned back into a normal assistant
     // message exactly as an SDK would do before sending the tool result.
     const content = buildResponse("anthropic", replay.data).render("anthropic", "svc").content;
