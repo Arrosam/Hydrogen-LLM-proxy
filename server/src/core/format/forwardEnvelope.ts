@@ -140,6 +140,9 @@ const STRIPPERS: Record<Family, (body: Json) => Json> = {
   anthropic: body => mapList(body, WIRE.messages, message => mapOrDrop(message, WIRE.content, anthropicBlock)),
   openai_completion: body => mapList(body, WIRE.messages, chatMessage),
   openai_responses: body => mapList(body, WIRE.input, responsesItem),
+  // No 2.3.x client speaks Google and no Google parser is registered yet; the
+  // rewrite's Google ingress restores carriers instead of stripping them (C9).
+  google_generative_ai: body => body,
 };
 
 /** Remove or replace forward-format envelopes in `family`'s echoed slots. */

@@ -36,7 +36,7 @@ export interface ImagePart {
 export type FileSource =
   | { kind: "base64"; mediaType: string; data: string }
   | { kind: "url"; url: string }
-  | { kind: "file_id"; id: string; family: "openai_completion" | "anthropic" | "openai_responses" };
+  | { kind: "file_id"; id: string; family: Family };
 
 /** A document/file attachment (PDF etc.): Anthropic `document`, Responses
  * `input_file`, Chat Completions `file` content part. */
@@ -54,7 +54,7 @@ export interface FilePart {
  * dropped when crossing families. */
 export interface OpaquePart {
   type: "opaque";
-  family: "openai_completion" | "anthropic" | "openai_responses";
+  family: Family;
   value: unknown;
   /** Required native semantics must reject an incapable target, never disappear. */
   required?: boolean;
@@ -198,7 +198,7 @@ export interface Tool {
   /** A provider-executed (server-side) or otherwise family-specific tool
    * declaration, kept verbatim: replayed untouched to the SAME family. An
    * unsupported cross-family declaration rejects explicitly. */
-  raw?: { family: "openai_completion" | "anthropic" | "openai_responses"; value: unknown };
+  raw?: { family: Family; value: unknown };
 }
 
 export type ToolChoice =
@@ -208,7 +208,7 @@ export type ToolChoice =
   | { type: "tool"; name: string }
   /** Provider-native selection (e.g. Responses web_search/allowed_tools).
    * A raw choice is replayable only on the family that supplied it. */
-  | { type: "raw"; family: "openai_completion" | "anthropic" | "openai_responses"; value: Record<string, unknown> };
+  | { type: "raw"; family: Family; value: Record<string, unknown> };
 
 /**
  * `pause_turn` is the server-side loop asking to be continued: the provider

@@ -8,11 +8,12 @@ import type { AnthropicEffort } from "./thinking";
  */
 
 /**
- * The wire family a client speaks or an upstream provider expects. There are
- * exactly three, and a provider's type is one of them 1:1 (no separate
- * "openai_compatible": a compatible endpoint is just openai_completion).
+ * The wire family (protocol) a client speaks or an upstream provider expects. A
+ * provider's type is one of them 1:1 (no separate "openai_compatible": a
+ * compatible endpoint is just openai_completion). `google_generative_ai` is the
+ * Gemini API (ARCH §2.1).
  */
-export const FAMILIES = ["openai_completion", "anthropic", "openai_responses"] as const;
+export const FAMILIES = ["openai_completion", "anthropic", "openai_responses", "google_generative_ai"] as const;
 export type Family = typeof FAMILIES[number];
 
 /** Named reasoning-effort levels (OpenAI `reasoning_effort`; mapped to a token
