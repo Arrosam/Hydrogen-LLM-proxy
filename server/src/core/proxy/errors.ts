@@ -38,8 +38,33 @@ export function failureMessage(f: AttemptFailure): string {
   return extractUpstreamMessage(f.errorBody) ?? f.message;
 }
 
-/** Try to extract a human message from an upstream error body. */
+/** Sanitizing reflected upstream text (ARCH §6.6, §7): an opaque token -- a
+ * run of base64 characters long enough to be a signature, encrypted content,
+ * key or id and mixing letters with digits -- is never echoed. Ordinary words,
+ * numbers and hyphenated model names are kept. */
+export const UPSTREAM_TEXT_REDACTION = Object.freeze({
+  MIN_TOKEN_CHARS: 20,
+  TOKEN_CHARS: "A-Za-z0-9+/=",
+  LETTER: /[A-Za-z]/,
+  DIGIT: /[0-9]/,
+  REPLACEMENT: "[redacted]",
+});
+
+const OPAQUE_TOKEN = new RegExp(`[${UPSTREAM_TEXT_REDACTION.TOKEN_CHARS}]{${UPSTREAM_TEXT_REDACTION.MIN_TOKEN_CHARS},}`, "g");
+
+/** Upstream text as Hydrogen may reflect it to a client, log or progress feed. */
+export function sanitizeUpstreamText(text: string): string {
+  const r = UPSTREAM_TEXT_REDACTION;
+  return text.replace(OPAQUE_TOKEN, token => r.LETTER.test(token) && r.DIGIT.test(token) ? r.REPLACEMENT : token);
+}
+
+/** A human message from an upstream error body, sanitized for reflection. */
 export function extractUpstreamMessage(body: unknown): string | null {
+  const message = upstreamMessage(body);
+  return message === null ? null : sanitizeUpstreamText(message);
+}
+
+function upstreamMessage(body: unknown): string | null {
   if (!body || typeof body !== "object") {
     return typeof body === "string" && body ? body.slice(0, 500) : null;
   }

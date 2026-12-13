@@ -1,12 +1,11 @@
 import { providerErrorEvent } from "../upstream/providerError";
 import { decodeReasoning, encodeReasoning } from "./reasoningBridge";
-import type { ParseOptions, RenderTarget } from "../ir/request";
+import { parsedMessages, type ParseOptions, type RenderTarget } from "../ir/request";
 import { isEnvelopeValue } from "../envelope/recognize";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   CarrierRuns,
   stampedBinding,
-  normalizeMessages,
   replayBinding,
   withoutBinding,
   orderReasoningFirst,
@@ -514,7 +513,7 @@ export class AnthropicRequest extends WireRequest {
       systemBlocks: Array.isArray(body.system) ? body.system : undefined,
       // Reasoning is NOT stripped here: what a target may be sent back is the
       // egress family's rule, applied in render().
-      messages: normalizeMessages(messages),
+      messages: parsedMessages(messages, opts),
       tools: parseTools(body.tools),
       toolChoice: parseToolChoice(body.tool_choice),
       params: parseParams(body),

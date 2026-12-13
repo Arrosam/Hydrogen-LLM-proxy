@@ -1,15 +1,15 @@
-// Request rules adapted from @earendil-works/pi-ai@1.5.2 dist/api/google-shared.js (convertMessages,
+// Adapted from @earendil-works/pi-ai@1.5.2 dist/api/google-shared.js (request rules: convertMessages,
 // mapToolChoice, resolveGoogleFunctionCallingMode, supportsGoogleStrictToolSampling) and
 // @deepseek-ai/dsh-llm-pi-ai@0.2.2-rc.5 src/context.ts (mid-conversation system-reminder rule,
 // tool-name recovery) (MIT, Copyright (c) 2025 Mario Zechner; Copyright (c) 2026 Earendil Inc.;
 // Copyright (c) 2026 DeepSeek). Modified for Hydrogen. See THIRD_PARTY_NOTICES.md.
 import { genId } from "../../../util/ids";
 import {
-  CarrierRuns, isRedactedReasoning, normalizeMessages, textOf,
+  CarrierRuns, isRedactedReasoning, textOf,
   type ContentPart, type FileSource, type ImagePart, type Message, type Tool, type ToolChoice, type ToolResultPart, type ToolUsePart,
 } from "../../ir/content";
 import type { GenerationParams, ResponseFormat } from "../../ir/params";
-import type { ParseOptions, RenderTarget } from "../../ir/request";
+import { parsedMessages, type ParseOptions, type RenderTarget } from "../../ir/request";
 import type { AnthropicVersion } from "../anthropicVersion";
 import { isAnthropicPrewarm } from "../anthropicVersion";
 import { isEnvelopeValue } from "../../envelope/recognize";
@@ -25,7 +25,7 @@ import {
   type GooglePart,
 } from "./parts";
 import { rewriteConstAsEnum } from "./schema";
-import { googleThinkingConfig, parseThinkingConfig } from "./thinking";
+import { defaultThinkingConfig, googleThinkingConfig, parseThinkingConfig } from "./thinking";
 
 /** Fixed values of the Google request codec (ARCH §5.4 "Request"). */
 export const GOOGLE_REQUEST = Object.freeze({
@@ -186,6 +186,26 @@ function parseTools(raw: unknown): Tool[] | undefined {
     }
   }
   return tools.length ? tools : undefined;
+}
+
+/** The canonical tool count a Gemini `tools` array declares (ARCH §5.4): one
+ * `functionDeclarations` entry packs many functions, any other entry is one
+ * native tool. Undefined when an entry or declaration is malformed. */
+export function googleWireToolCount(raw: readonly unknown[]): number | undefined {
+  let count = 0;
+  for (const entry of raw) {
+    if (!isRecord(entry) || !Object.keys(entry).length) return undefined;
+    const declarations = entry[GOOGLE_REQUEST.FUNCTION_DECLARATIONS];
+    if (declarations === undefined) { count++; continue; }
+    if (!Array.isArray(declarations) || !declarations.every(validDeclaration)) return undefined;
+    count += declarations.length;
+  }
+  return count;
+}
+
+function validDeclaration(d: unknown): boolean {
+  const schema = isRecord(d) ? d.parametersJsonSchema ?? d.parameters : undefined;
+  return isRecord(d) && typeof d.name === "string" && d.name.length > 0 && (schema == null || isRecord(schema));
 }
 
 /** `toolConfig` as a canonical choice; anything beyond one plain mode stays native. */
@@ -417,7 +437,7 @@ function generationConfig(p: GenerationParams, target: RenderTarget): Record<str
     if (p.responseFormat.type === "json_schema") config.responseJsonSchema = p.responseFormat.schema;
   }
   const thinking = p.thinking ?? p.anthropicEffort;
-  if (thinking !== undefined) config.thinkingConfig = googleThinkingConfig(thinking, target.upstreamModel);
+  set("thinkingConfig", thinking !== undefined ? googleThinkingConfig(thinking, target.upstreamModel) : defaultThinkingConfig(p.includeThoughts));
   // The client's own unmodelled generationConfig keys never override a rendered one.
   const native = p.passthrough?.family === FAMILY ? p.passthrough.params[GOOGLE_REQUEST.GENERATION_CONFIG] : undefined;
   return isRecord(native) ? { ...native, ...config } : config;
@@ -444,7 +464,7 @@ export class GoogleRequest extends WireRequest {
     return new GoogleRequest({
       requestedService: service.startsWith(GOOGLE_REQUEST.MODEL_PREFIX) ? service.slice(GOOGLE_REQUEST.MODEL_PREFIX.length) : service,
       system: systemText(body.systemInstruction),
-      messages: normalizeMessages(messages),
+      messages: parsedMessages(messages, opts),
       tools: parseTools(body.tools),
       toolChoice: parseToolConfig(body.toolConfig),
       params: parseParams(body),

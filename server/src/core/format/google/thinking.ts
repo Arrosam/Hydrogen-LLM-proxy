@@ -40,6 +40,9 @@ export interface GoogleThinkingConfig {
   thinkingLevel?: string;
 }
 
+/** Thoughts requested: while thinking is on their signatures are replay data. */
+const THOUGHTS_ON: Readonly<GoogleThinkingConfig> = Object.freeze({ includeThoughts: true });
+
 /** pi-ai `usesGoogleThinkingLevel`. */
 export function usesThinkingLevel(model: string): boolean {
   const id = model.toLowerCase();
@@ -65,13 +68,20 @@ export function googleThinkingConfig(thinking: ThinkingLevel, model: string): Go
     return levels ? { thinkingLevel: lowestLevel(model) } : { thinkingBudget: GOOGLE_THINKING.DISABLED_BUDGET };
   }
   if (thinking === GOOGLE_THINKING.UNSUPPORTED_LEVEL) throw new FormatConversionError("between_tools cannot be represented by Gemini thinking");
-  const on = { includeThoughts: true };
+  const on = { ...THOUGHTS_ON };
   if (typeof thinking === "object") return { ...on, thinkingBudget: thinking.budget };
   if ((GOOGLE_THINKING.DYNAMIC_LEVELS as readonly string[]).includes(thinking)) {
     return levels ? on : { ...on, thinkingBudget: GOOGLE_THINKING.DYNAMIC_BUDGET };
   }
   const effort = thinking as EffortLevel;
   return levels ? { ...on, thinkingLevel: GOOGLE_THINKING.LEVELS[effort] } : { ...on, thinkingBudget: effortBudget(model, effort) };
+}
+
+/** The upstream `thinkingConfig` of a request without a canonical thinking level:
+ * a Google client that asked only for its thoughts (`includeThoughts:true`, the
+ * model's default thinking) still has them requested (ARCH §5.4); otherwise none. */
+export function defaultThinkingConfig(includeThoughts: boolean | undefined): GoogleThinkingConfig | undefined {
+  return includeThoughts ? { ...THOUGHTS_ON } : undefined;
 }
 
 /** A client `thinkingConfig` as a canonical thinking level (Google ingress). */

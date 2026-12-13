@@ -4,12 +4,13 @@ import type { AnthropicVersion } from "./anthropicVersion";
 import type { ParseOptions, Request, RequestData } from "../ir/request";
 import type { Response } from "../ir/response";
 import { BlockAccumulator, type BoundBlock, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
-import { isPendingBinding, type ContentPart, type Message } from "../ir/content";
+import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../ir/content";
 import type { CarrierRef, EnvelopeBinding } from "../envelope/types";
 import type { ReplayEnvelope, RestoreReport } from "../envelope/restore";
 import { guardToolArguments } from "../ir/toolArguments";
 import { ENVELOPE_MARKERS } from "../envelope/markers";
 import { isReservedId } from "../envelope/recognize";
+import { genId } from "../../util/ids";
 
 /**
  * Runtime registry of the format subclasses. The base Request/Response classes
@@ -92,11 +93,13 @@ export interface ParsedClientRequest {
 export function parseClientRequest(family: Family, body: Record<string, unknown>, version?: AnthropicVersion,
   replay?: IngressReplay): ParsedClientRequest {
   const carriers: CarrierRef[] = [];
-  const parsed = requestClass(family).parse(body, version, { carriers });
-  const request = buildRequest(family, { ...parsed.data(), messages: withoutReservedIds(parsed.messages) });
-  if (!replay) return { request };
-  const { messages, report } = replay.envelope.restoreWithReport(request.messages, carriers, replay.binding);
-  return { request: buildRequest(family, { ...request.data(), messages }), restore: report };
+  // Restore runs on the raw wire messages the carrier runs count, before any
+  // same-role merge (ARCH §2.6); normalization follows.
+  const parsed = requestClass(family).parse(body, version, { carriers, raw: true });
+  const raw = withoutReservedIds(parsed.messages);
+  const restored = replay ? replay.envelope.restoreWithReport(raw, carriers, replay.binding) : undefined;
+  const request = buildRequest(family, { ...parsed.data(), messages: normalizeMessages(restored?.messages ?? raw) });
+  return restored ? { request, restore: restored.report } : { request };
 }
 
 /** Deterministic short tool id for a reserved `hy2_` one (ARCH §0.2, §11.4):
@@ -196,6 +199,13 @@ export class PublicCallIds {
   nativeOf(id: string): string {
     return this.natives.get(id) ?? id;
   }
+
+  /** The event with a shown call handle mapped back to its native id: what a
+   * generation's accumulator binds, even for a fabricated stream of a response
+   * that already shows handles. */
+  nativeEvent(ev: StreamEvent): StreamEvent {
+    return mapCallEvent(ev, id => this.nativeOf(id));
+  }
 }
 
 /** The event with its client call id mapped by `map`. */
@@ -214,7 +224,7 @@ class PublicCallBlocks extends BlockAccumulator {
   }
 
   override accept(ev: StreamEvent): BoundBlock[] {
-    return this.inner.accept(mapCallEvent(ev, id => this.calls.nativeOf(id))).map(block => {
+    return this.inner.accept(this.calls.nativeEvent(ev)).map(block => {
       const part = publicCall({ ...block.part, binding: block.binding });
       const { binding, ...shown } = part;
       return { part: shown as BoundBlock["part"], binding: binding! };
@@ -228,6 +238,22 @@ class PublicCallBlocks extends BlockAccumulator {
 
 async function* publicEvents(events: AsyncGenerator<StreamEvent>, calls: PublicCallIds): AsyncGenerator<StreamEvent> {
   for await (const ev of events) yield mapCallEvent(ev, id => calls.publicOf(id));
+}
+
+/** Prefix of the local response id each client wire shows (ARCH §6.6: never
+ * the upstream response id). */
+export const LOCAL_RESPONSE_ID_PREFIX: Readonly<Record<Family, string>> = Object.freeze({
+  openai_completion: "chatcmpl", anthropic: "msg", openai_responses: "resp", google_generative_ai: "resp",
+});
+
+/** A fresh local response id for a client of `family`. */
+export function localResponseId(family: Family): string {
+  return genId(LOCAL_RESPONSE_ID_PREFIX[family]);
+}
+
+/** The client's events: the stream start carries a local response id. */
+async function* localResponseEvents(events: AsyncGenerator<StreamEvent>, family: Family): AsyncGenerator<StreamEvent> {
+  for await (const ev of events) yield ev.type === "start" ? { ...ev, id: localResponseId(family) } : ev;
 }
 
 /** Build a Response of `family` from canonical data (for rendering to a client).
@@ -253,8 +279,9 @@ export function serializeStream(
   framing: StreamFraming = STREAM_FRAMING.SSE,
 ): AsyncGenerator<string> {
   const serialize = streamSerializer(family, framing);
-  if (!ctx.blocks) return serialize(events, ctx);
-  return serialize(publicEvents(events, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
+  const local = localResponseEvents(events, family);
+  if (!ctx.blocks) return serialize(local, ctx);
+  return serialize(publicEvents(local, calls), { ...ctx, blocks: new PublicCallBlocks(ctx.blocks, calls) });
 }
 
 /** The one framing selection point: a family without the requested framing fails explicitly. */
