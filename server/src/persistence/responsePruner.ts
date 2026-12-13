@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RetentionCursor, RetentionResult } from "./responseRetention";
 import type { ResponsePruneWorkerData } from "./responsePruneWorker";
+import { pruneMigrationCopies } from "./migrations/replayV2";
 
 export interface ResponsePruneTask { result: Promise<RetentionResult>; stopped: Promise<void>; cancel(): void }
 export type ResponsePruneRunner = (databasePath: string, cursor: RetentionCursor) => ResponsePruneTask;
@@ -85,6 +86,12 @@ export class ResponsePruner {
   }
   /** Shutdown must not await a native IO stall. The worker is unref'd/terminated. */
   close(): void { this.closed = true; this.clearTimer(); this.task?.cancel(); }
+  /** The pre-replay-v2 rollback copy beside the database expires with the
+   * response-retention window the worker just applied (ARCH §9.1 step 1). */
+  private pruneCopies(retentionMs: number | undefined): void {
+    try { pruneMigrationCopies(path.dirname(path.resolve(this.databasePath)), retentionMs, Date.now()); }
+    catch (error) { this.failed(error instanceof Error ? error : new Error("Pre-migration copy deletion failed")); }
+  }
   private clearTimer(): void { if (this.timer) clearTimeout(this.timer); this.timer = null; }
   private schedule(delay: number): void {
     if (!this.started || this.paused || this.closed || this.task) return;
@@ -98,7 +105,7 @@ export class ResponsePruner {
       this.task = task;
       try {
         const result = await task.result;
-        if (!this.closed && !this.paused) { this.cursor = result.cursor; this.report(result); }
+        if (!this.closed && !this.paused) { this.cursor = result.cursor; this.report(result); this.pruneCopies(result.cursor.ttlMs); }
       } catch (error) {
         if (!this.closed && !this.paused) this.failed(error instanceof Error ? error : new Error("Response retention failed"));
       } finally {
