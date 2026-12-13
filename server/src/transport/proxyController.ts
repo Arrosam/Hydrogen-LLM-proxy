@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { Family } from "../core/format/family";
-import { parseClientRequest, serializeStream } from "../core/format/registry";
+import { parseClientRequest, serializeStream, STREAM_FRAMING, type StreamFraming } from "../core/format/registry";
 import { ReplayCapacityError } from "../core/envelope/records";
 import { createReplayEnvelope, type RestoreReport } from "../core/envelope/restore";
 import type { ClientReplaySealer, EnvelopeBinding } from "../core/envelope/types";
@@ -12,7 +12,7 @@ import { EXECUTION_REPLAY, generationOf, responseGeneration, type Generation } f
 import type { Response } from "../core/ir/response";
 import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import { FormatConversionError } from "../core/format/errors";
-import { buildErrorBody, buildErrorFrame, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
+import { buildErrorBody, buildErrorFrame, errorFrame, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
 import {
   newAccumulator,
   tapStream,
@@ -33,7 +33,7 @@ import { requireClientToken } from "../auth/tokenAuth";
 import { genId } from "../util/ids";
 import { asMillis } from "../util/time";
 import type { ModelServiceRow, Token } from "../db/schema";
-import { bestEffortLogger, type HttpRequestInfo } from "../observability/requestLogger";
+import { bestEffortLogger, redactQuery, type HttpRequestInfo } from "../observability/requestLogger";
 import { ProgressRecorder } from "../observability/progressRecorder";
 import { JsonKeepalive } from "./jsonKeepalive";
 import { generationDelivery } from "./responseWire";
@@ -56,13 +56,29 @@ export function proxyReplay(masterKey: Buffer | undefined): ProxyReplay | undefi
   return { keyring, envelope: createReplayEnvelope(keyring) };
 }
 
+/** What a route decides instead of the body (Google ingress, ARCH §8.1): the
+ * action selects streaming, `alt=sse` the stream framing. */
+export interface IngressOptions {
+  stream?: boolean;
+  framing?: StreamFraming;
+}
+
 /** A chat request handler for one client protocol. */
-export type ChatHandler = (req: FastifyRequest, reply: FastifyReply, ingress: Family) => Promise<unknown>;
+export type ChatHandler = (req: FastifyRequest, reply: FastifyReply, ingress: Family, options?: IngressOptions) => Promise<unknown>;
+
+/** A model list an ingress answers on the shared `GET /v1/models` route when
+ * the request is in its style (ARCH §8.1 `/v1` alias). */
+export interface IngressModelList {
+  family: Family;
+  claims(req: FastifyRequest): boolean;
+  list(req: FastifyRequest, reply: FastifyReply): unknown;
+}
 
 /** Further client protocol routes served by the same chat pipeline (the
  * Google ingress, card C11): registered by {@link ProxyController.register}. */
 export interface IngressRoutes {
   register(app: FastifyInstance, handle: ChatHandler): void;
+  modelList?: IngressModelList;
 }
 
 /** Preserve the defined codes of typed local tool preflight failures. All
@@ -72,13 +88,16 @@ function proxyFailureBody(family: Family, status: number, message: string, failu
   if ((!failure.terminal && !failure.localToolMismatch) || !failure.errorBody || typeof failure.errorBody !== "object") return body;
   const source = (failure.errorBody as Record<string, unknown>).error;
   const code = source && typeof source === "object" ? (source as Record<string, unknown>).code : undefined;
-  if (code === "hydrogen_tool_name_conflict" || code === "tool_not_found") (body.error as Record<string, unknown>).code = code;
+  const envelope = body.error as Record<string, unknown>;
+  // Google's code slot is the numeric HTTP status its clients parse; it keeps it.
+  if (typeof envelope.code === "number") return body;
+  if (code === "hydrogen_tool_name_conflict" || code === "tool_not_found") envelope.code = code;
   return body;
 }
 
-function proxyFailureFrame(family: Family, status: number, message: string, failure: AttemptFailure): string {
-  const body = JSON.stringify(proxyFailureBody(family, status, message, failure));
-  return family === "anthropic" || family === "openai_responses" ? `event: error\ndata: ${body}\n\n` : `data: ${body}\n\n`;
+function proxyFailureFrame(family: Family, status: number, message: string, failure: AttemptFailure, framing: StreamFraming,
+  opened = false): string {
+  return errorFrame(family, proxyFailureBody(family, status, message, failure), framing, opened);
 }
 
 interface RequestCtx {
@@ -93,6 +112,11 @@ interface RequestCtx {
   thinkingFormat: ThinkingFormat;
   /** The authenticated client binding sealed values are scoped to; null = no sealing. */
   binding: EnvelopeBinding | null;
+  /** Wire framing of a client stream (SSE unless a Google JSON-array route). */
+  framing: StreamFraming;
+  /** Google `includeThoughts` (ARCH §5.4): false hides readable thought parts
+   * from this client; their sealed records still travel. */
+  presentation: { includeThoughts?: boolean };
 }
 
 /**
@@ -105,12 +129,13 @@ interface RequestCtx {
  * parsed out of it — so the only thing that reference achieved was keeping the
  * parsed conversation alive until the log row was written.
  */
-function httpInfo(req: FastifyRequest, capture: (v: unknown) => string): HttpRequestInfo {
+export function httpInfo(req: FastifyRequest, capture: (v: unknown) => string): HttpRequestInfo {
   const [path, query = ""] = req.url.split("?");
   const info: HttpRequestInfo = {
     method: req.method,
     path,
-    query,
+    // A credential query value (Google `?key=`) never enters any log path (ARCH §8.2).
+    query: redactQuery(query) ?? "",
     headers: req.headers as Record<string, unknown>,
     bodyPayload: capture(req.body),
   };
@@ -168,6 +193,12 @@ const SSE_HEADERS = {
   "x-accel-buffering": "no",
 } as const;
 
+/** Response headers of a client stream per framing; Google's JSON array is JSON. */
+const STREAM_HEADERS: Readonly<Record<StreamFraming, Record<string, string>>> = Object.freeze({
+  [STREAM_FRAMING.SSE]: SSE_HEADERS,
+  [STREAM_FRAMING.JSON_ARRAY]: { ...SSE_HEADERS, "content-type": "application/json; charset=utf-8" },
+});
+
 /**
  * Dead-air guard for a streaming request. A buffering executor (Micro Agent,
  * Reliable Streaming) — or a slow upstream first token — can be silent for
@@ -189,6 +220,7 @@ class SseKeepalive {
     private readonly family: Family,
     graceMs: number,
     private readonly intervalMs: number,
+    private readonly framing: StreamFraming,
   ) {
     this.graceTimer = setTimeout(() => this.commit(), graceMs);
     this.graceTimer.unref?.();
@@ -199,7 +231,7 @@ class SseKeepalive {
     if (this.committed || raw.destroyed || raw.headersSent) return;
     this.reply.hijack();
     this.committed = true;
-    try { raw.writeHead(200, SSE_HEADERS); raw.write(pingFrame(this.family)); }
+    try { raw.writeHead(200, STREAM_HEADERS[this.framing]); raw.write(pingFrame(this.family, this.framing)); }
     catch { this.stop(); raw.destroy(); return; }
     raw.once("close", () => this.stop());
     this.pingTimer = setInterval(() => {
@@ -207,7 +239,7 @@ class SseKeepalive {
         this.stop();
         return;
       }
-      try { raw.write(pingFrame(this.family)); } catch { this.stop(); raw.destroy(); }
+      try { raw.write(pingFrame(this.family, this.framing)); } catch { this.stop(); raw.destroy(); }
     }, this.intervalMs);
     this.pingTimer.unref?.();
   }
@@ -281,13 +313,20 @@ export class ProxyController {
       "/v1/models",
       {
         onRequest: (req: FastifyRequest, reply: FastifyReply) => {
-          const family: Family = req.headers["anthropic-version"] ? "anthropic" : "openai_completion";
+          const family: Family = this.modelListOf(req)?.family ?? (req.headers["anthropic-version"] ? "anthropic" : "openai_completion");
           return requireClientToken(tokens, family, false)(req, reply);
         },
       },
-      (req) => this.handleListModels(req),
+      (req, reply) => this.modelListOf(req)?.list(req, reply) ?? this.handleListModels(req),
     );
-    for (const routes of this.ingressRoutes) routes.register(app, (req, reply, ingress) => this.handleChat(req, reply, ingress));
+    for (const routes of this.ingressRoutes) {
+      routes.register(app, (req, reply, ingress, options) => this.handleChat(req, reply, ingress, options));
+    }
+  }
+
+  /** The ingress whose style a `GET /v1/models` request is in, if any. */
+  private modelListOf(req: FastifyRequest): IngressModelList | undefined {
+    return this.ingressRoutes.find(routes => routes.modelList?.claims(req))?.modelList;
   }
 
   /** The generation-scoped writer of sealed carriers (ARCH §6.7); none without a binding. */
@@ -301,7 +340,7 @@ export class ProxyController {
    * A replay that cannot fit the carrier budgets yields a content-free error. */
   private renderClientBody(ctx: RequestCtx, response: Response): { body: Record<string, unknown> } | { error: string; status: number } {
     const sealer = this.sealerFor(ctx, responseGeneration(response.content));
-    try { return { body: response.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.thinkingFormat, ...(sealer ? { sealer } : {}) }) }; }
+    try { return { body: response.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.thinkingFormat, ...ctx.presentation, ...(sealer ? { sealer } : {}) }) }; }
     catch (error) {
       if (!(error instanceof ReplayCapacityError)) throw error;
       return { error: ReplayCapacityError.MESSAGE, status: PROXY_REPLAY.CAPACITY_STATUS };
@@ -318,14 +357,14 @@ export class ProxyController {
     return reply.code(status).send(buildErrorBody(family, status, message));
   }
 
-  private async handleChat(req: FastifyRequest, reply: FastifyReply, ingress: Family): Promise<unknown> {
+  private async handleChat(req: FastifyRequest, reply: FastifyReply, ingress: Family, options: IngressOptions = {}): Promise<unknown> {
     const releaseWork = this.deps.requestGate?.acquire();
     const releaseQuota = req.quotaLease?.retain();
-    try { return await this.handleChatOwned(req, reply, ingress); }
+    try { return await this.handleChatOwned(req, reply, ingress, options); }
     finally { releaseQuota?.(); releaseWork?.(); }
   }
 
-  private async handleChatOwned(req: FastifyRequest, reply: FastifyReply, ingress: Family): Promise<unknown> {
+  private async handleChatOwned(req: FastifyRequest, reply: FastifyReply, ingress: Family, options: IngressOptions = {}): Promise<unknown> {
     if (this.stateful?.accepts(req.body, ingress)) return this.stateful.create(req, reply, ingress);
     const token = req.clientToken!;
     // Take the local reference BEFORE httpInfo clears req.body, then let it go as
@@ -348,6 +387,7 @@ export class ProxyController {
       return this.replyError(reply, ingress, 400, error instanceof FormatConversionError ? error.message : "Invalid request body.");
     }
     body = null;
+    if (options.stream !== undefined) request = request.withStream(options.stream);
 
     const serviceName = request.requestedService;
     if (!serviceName) {
@@ -419,7 +459,9 @@ export class ProxyController {
       return this.replyError(reply, ingress, 500, `Model '${serviceName}' has an invalid definition.`);
     }
 
-    const ctx: RequestCtx = { traceId, token, service, serviceName, http, started, ingress, thinkingFormat, binding };
+    const presentation = request.params.includeThoughts === undefined ? {} : { includeThoughts: request.params.includeThoughts };
+    const ctx: RequestCtx = { traceId, token, service, serviceName, http, started, ingress, thinkingFormat, binding,
+      framing: options.framing ?? STREAM_FRAMING.SSE, presentation };
     // Register the request for real-time progress monitoring.
     this.deps.activeRequests.start({ traceId, tokenId: token.id, serviceId: service.id, serviceName, ingress, streaming: request.stream });
     try {
@@ -444,6 +486,7 @@ export class ProxyController {
           reply, ingress,
           this.deps.streamCommitGraceMs ?? 2_500,
           this.deps.streamPingIntervalMs ?? 10_000,
+          ctx.framing,
         );
         const outcome = await executor.stream(request, undefined, { progress: prog, signal: clientGone.signal, replayKeys }).finally(() => keepalive.stop());
         keepalive.stop();
@@ -595,7 +638,7 @@ export class ProxyController {
     const raw = reply.raw;
     try {
       if (!raw.destroyed && !raw.writableEnded) {
-        raw.write(proxyFailureFrame(ctx.ingress, status, message, failure));
+        raw.write(proxyFailureFrame(ctx.ingress, status, message, failure, ctx.framing));
         raw.end();
       }
     } catch { /* the connection died first; the log below still tells the truth */ }
@@ -671,7 +714,7 @@ export class ProxyController {
   private async relay(reply: FastifyReply, ctx: RequestCtx, value: StreamValue, o: { attempts: number; attemptPath: unknown; committed?: boolean }): Promise<void> {
     const acc: StreamAccumulator = newAccumulator();
     const generation = generationOf(value);
-    const delivery = generationDelivery({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat }, generation, g => this.sealerFor(ctx, g));
+    const delivery = generationDelivery({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat, ...ctx.presentation }, generation, g => this.sealerFor(ctx, g));
     // The generation's blocks are captured before any presentation filter, so
     // reasoning the client does not see is still sealed for its producer.
     const validated = delivery.observe(requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family)));
@@ -680,7 +723,7 @@ export class ProxyController {
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.
     const shaped = withThinkingFormat(events, ctx.thinkingFormat);
-    const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), delivery.ctx, generation?.calls);
+    const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), delivery.ctx, generation?.calls, ctx.framing);
 
     // Capture the upstream body now and drop it. The log row for a stream is
     // written when the last chunk has been relayed, which can be minutes later;
@@ -696,6 +739,9 @@ export class ProxyController {
     // Do not commit until the first actual frame. A zero-frame failure can
     // still return a real HTTP error rather than discarding a buffered head.
     let committed = o.committed === true;
+    // Whether a stream frame (not a keep-alive) is on the wire: a JSON-array
+    // error frame then continues the open array instead of opening one.
+    let opened = false;
 
     // Start an async writer that drains the generator into the raw response.
     // Using raw.write + raw.flush (instead of Readable.from) avoids the
@@ -715,10 +761,11 @@ export class ProxyController {
           }
           if (!committed) {
             reply.hijack();
-            raw.writeHead(200, SSE_HEADERS);
+            raw.writeHead(200, STREAM_HEADERS[ctx.framing]);
             committed = true;
           }
           const ok = raw.write(chunk);
+          opened = true;
           // Flush immediately so the chunk reaches the client (not buffered).
           const flushable = raw as unknown as { flush?: () => void };
           if (typeof flushable.flush === "function") flushable.flush();
@@ -760,7 +807,7 @@ export class ProxyController {
             if (!committed && answerIsShort) {
               reply.code(failureCode).send(buildErrorBody(ctx.ingress, failureCode, acc.error ?? streamError ?? "upstream stream ended before completion (truncated)"));
             } else if (acc.error || protocolError || replayError || capacityError) {
-              raw.write(buildErrorFrame(ctx.ingress, failureCode, acc.error ?? streamError!));
+              raw.write(buildErrorFrame(ctx.ingress, failureCode, acc.error ?? streamError!, ctx.framing, opened));
               raw.end();
             } else if (answerIsShort) raw.destroy();
             else raw.end();

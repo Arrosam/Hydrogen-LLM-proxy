@@ -4,7 +4,7 @@ import type { ResolvedTarget } from "../catalog/catalog";
 import { project } from "../core/context/project";
 import { prefixDigest } from "../core/context/prefixDigest";
 import { presetReplayPolicy, resolveReplayPolicy } from "../core/context/policy";
-import type { ProtocolReplayRules, ResolvedReplayTarget } from "../core/context/types";
+import type { ProjectionResult, ProtocolReplayRules, ResolvedReplayTarget } from "../core/context/types";
 import { ANTHROPIC_REPLAY_RULES } from "../core/context/protocols/anthropic";
 import { COMPLETION_REPLAY_RULES } from "../core/context/protocols/completion";
 import { RESPONSES_REPLAY_RULES } from "../core/context/protocols/responses";
@@ -139,6 +139,20 @@ interface ProjectedAttempt {
 function resolveRate(r: number | (() => number) | undefined): number {
   if (r == null) return 2000;
   return typeof r === "function" ? r() : r;
+}
+
+/**
+ * Project an unprojected history for one resolved target (ARCH §4.2): its
+ * replay fields, the target protocol's rules and the request's thinking mode.
+ * Shared by every attempt and by the Google `countTokens` forward (card C11).
+ */
+export function projectFor(ready: Request, t: ResolvedTarget, thinking: ThinkingLevel | undefined, keys: ReplayKeys | undefined):
+  ProjectionResult & { replay: ResolvedReplayTarget; rules: ProtocolReplayRules } {
+  const replay = replayTarget(t, keys);
+  const rules = REPLAY_RULES[t.family];
+  const projected = project({ ...ready.data(), messages: localToolHistory(ready.messages) },
+    { producer: replay.producer, policy: replay.policy, rules, manualThinking: isManualThinking(thinking) });
+  return { ...projected, replay, rules };
 }
 
 /** Shared dependencies every executor needs. */
@@ -321,10 +335,7 @@ export class ModelService {
    */
   private projectAttempt(ready: Request, t: ResolvedTarget, merged: Request, step: ServiceStep,
     opts: InvokeOptions & { timeoutMs: number }, prog: ProgressRecorder | null): ProjectedAttempt {
-    const replay = replayTarget(t, opts.replayKeys);
-    const rules = REPLAY_RULES[t.family];
-    const { data, report } = project({ ...ready.data(), messages: localToolHistory(ready.messages) },
-      { producer: replay.producer, policy: replay.policy, rules, manualThinking: isManualThinking(merged.params.thinking) });
+    const { data, report, replay, rules } = projectFor(ready, t, merged.params.thinking, opts.replayKeys);
     prog?.record("llm", EXECUTION_REPLAY.PROJECT_NODE, `history projected for ${t.family}`, { ...report });
     const source: AssistantSource = { ...replay.producer, ...(rules.prefixBound ? { prefixDigest: prefixDigest(data, data.messages.length) } : {}) };
     return {
