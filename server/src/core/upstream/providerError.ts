@@ -1,9 +1,36 @@
+// Adapted from @deepseek-ai/dsh-llm@0.2.2-rc.5 src/error.ts (context-window and
+// oversized-request detectors), MIT, Copyright (c) 2026 DeepSeek. Modified for
+// Hydrogen (status mapping, Google error envelopes, replay rejection). See THIRD_PARTY_NOTICES.md.
 import type { StreamEvent } from "../ir/stream";
 
 export interface ProviderFailure {
   message: string;
   status: number;
   retryable: boolean;
+  /** The provider rejected replayed thinking, signatures or item ids (ARCH §7).
+   * Informational for the operator: it never triggers a retry. */
+  replayRejected?: boolean;
+}
+
+/** Google API status names and their HTTP statuses (Gemini API troubleshooting,
+ * google.rpc.Code), for envelopes that carry a name but no numeric code. */
+const GOOGLE_STATUS: Readonly<Record<string, number>> = Object.freeze({
+  INVALID_ARGUMENT: 400, FAILED_PRECONDITION: 400, OUT_OF_RANGE: 400, UNAUTHENTICATED: 401,
+  PERMISSION_DENIED: 403, NOT_FOUND: 404, RESOURCE_EXHAUSTED: 429, INTERNAL: 500,
+  UNAVAILABLE: 503, DEADLINE_EXCEEDED: 504,
+});
+
+/** HTTP error statuses a provider can report in its envelope. */
+const ERROR_STATUS = Object.freeze({ MIN: 400, MAX: 599 });
+
+/** The first field that holds an HTTP error status: a numeric status (Google
+ * puts it in `code`) or a Google status name. */
+function suppliedStatus(error: Record<string, unknown>): number | undefined {
+  for (const value of [error.status, error.status_code, error.code]) {
+    const status = typeof value === "string" && Object.hasOwn(GOOGLE_STATUS, value) ? GOOGLE_STATUS[value] : Number(value);
+    if (Number.isInteger(status) && status! >= ERROR_STATUS.MIN && status! <= ERROR_STATUS.MAX) return status;
+  }
+  return undefined;
 }
 
 /** Context-window and oversized-request conditions. The pattern set follows the
@@ -43,16 +70,20 @@ export function providerFailure(value: unknown): ProviderFailure {
   // the unclassified 502 the envelope-less path has always produced.
   const taxonomy = `${fieldText(error.code)} ${fieldText(error.type)}`.toLowerCase();
   const withMessage = `${taxonomy} ${message}`.toLowerCase();
-  const supplied = Number(error.status ?? error.status_code);
-  const status = Number.isInteger(supplied) && supplied >= 400 && supplied <= 599 ? supplied
-    : CONTEXT_WINDOW.test(withMessage) ? 400
+  const status = suppliedStatus(error)
+    ?? (CONTEXT_WINDOW.test(withMessage) ? 400
     : REQUEST_TOO_LARGE.test(withMessage) ? 413
     : /rate_limit|too_many_requests/.test(taxonomy) ? 429
     : /overload|unavailable|server_error|internal_error/.test(taxonomy) ? 503
     : /authentication|invalid_api_key/.test(taxonomy) ? 401
     : /permission|forbidden/.test(taxonomy) ? 403
-    : /invalid_request|invalid_argument|bad_request|validation|not_found|billing|insufficient_quota/.test(taxonomy) ? 400 : 502;
+    : /invalid_request|invalid_argument|bad_request|validation|not_found|billing|insufficient_quota/.test(taxonomy) ? 400 : 502);
   return { message, status, retryable: status === 429 || status >= 500 && status !== 502 };
+}
+
+/** The failure with the protocol's replay-rejection verdict (ARCH §7). */
+export function withReplayRejection(failure: ProviderFailure, isReplayRejection: (status: number, message: string) => boolean): ProviderFailure {
+  return isReplayRejection(failure.status, failure.message) ? { ...failure, replayRejected: true } : failure;
 }
 
 export function providerErrorEvent(value: unknown, usage?: Extract<StreamEvent, { type: "finish" }>["usage"]): Extract<StreamEvent, { type: "finish" }> {
