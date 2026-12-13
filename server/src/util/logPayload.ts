@@ -9,6 +9,8 @@
  * formattable) while its size is bounded.
  */
 
+import { isEnvelopeValue } from "../core/envelope/recognize";
+
 /** Pretty-print indentation, shared with the size estimate that must match it. */
 const INDENT = 2;
 /** Shortest a string field is ever truncated to, in the structured and slim forms. */
@@ -36,15 +38,51 @@ const REDACT_KEYS = new Set([
   "access_token",
   "secret",
   "password",
+  // Google client key header (ARCH §8.2).
+  "x-goog-api-key",
+  "x_goog_api_key",
 ]);
 
-/** Deep-copy `value`, replacing values of credential-named keys with a marker. */
+/**
+ * Replay data that never reaches a log (ARCH §6.6, §7): Hydrogen envelope
+ * values anywhere, provider-private replay fields by name, and the `data` of
+ * opaque reasoning blocks. The client `?key=` query value is masked inside
+ * any logged string (ARCH §8.2).
+ */
+const LOG_REDACTION = Object.freeze({
+  MARKER: "[redacted]",
+  /** Lowercased keys whose string value is a provider signature or ciphertext. */
+  KEYS: new Set(["signature", "thoughtsignature", "thought_signature", "encrypted_content"]),
+  /** Block `type`s whose `data` is opaque replay bytes. */
+  OPAQUE_TYPES: new Set(["redacted_thinking", "reasoning.encrypted"]),
+  OPAQUE_FIELD: "data",
+  TYPE_FIELD: "type",
+  /** A `key` query parameter inside a logged string (URLs, error messages). */
+  QUERY_KEY: /([?&]key=)[^&#\s"']+/gi,
+  QUERY_KEY_REPLACEMENT: "$1[redacted]",
+});
+
+/** Whether a field's value is replaced by the marker: a credential-named key,
+ * a replay field, opaque reasoning `data` or an envelope value. */
+function isRedactedField(key: string, value: unknown, parent: object): boolean {
+  const name = key.toLowerCase();
+  if (REDACT_KEYS.has(name)) return true;
+  if (typeof value !== "string") return false;
+  const r = LOG_REDACTION;
+  return r.KEYS.has(name) || isEnvelopeValue(value)
+    || (name === r.OPAQUE_FIELD && r.OPAQUE_TYPES.has(String((parent as Record<string, unknown>)[r.TYPE_FIELD])));
+}
+
+/** Deep-copy `value`, replacing credential and replay values with a marker. */
 function redactSensitive(value: unknown): unknown {
+  if (typeof value === "string") {
+    return isEnvelopeValue(value) ? LOG_REDACTION.MARKER : value.replace(LOG_REDACTION.QUERY_KEY, LOG_REDACTION.QUERY_KEY_REPLACEMENT);
+  }
   if (Array.isArray(value)) return value.map(redactSensitive);
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = REDACT_KEYS.has(k.toLowerCase()) ? "[redacted]" : redactSensitive(v);
+      out[k] = isRedactedField(k, v, value) ? LOG_REDACTION.MARKER : redactSensitive(v);
     }
     return out;
   }
@@ -80,7 +118,7 @@ function truncateStrings(value: unknown, perStringMax: number): unknown {
  *
  * `stringCap` counts each string as if already truncated to that length, which
  * answers "can truncating strings ever make this fit?" before any copy is made.
- * Credential-named keys count as one char, so the bound also holds for the
+ * Redacted fields count as one char, so the bound also holds for the
  * redacted form and the walk can run on the raw payload.
  */
 function approxLength(value: unknown, stopAfter = Infinity, stringCap = Infinity): number {
@@ -107,7 +145,7 @@ function approxLength(value: unknown, stopAfter = Infinity, stringCap = Infinity
       for (const k in v) {
         if (!Object.hasOwn(v, k)) continue;
         n += child + k.length + 3; // "key":
-        if (REDACT_KEYS.has(k.toLowerCase())) n += 1;
+        if (isRedactedField(k, (v as Record<string, unknown>)[k], v)) n += 1;
         else if (walk((v as Record<string, unknown>)[k], depth + 1)) return true;
       }
       return n > stopAfter;
