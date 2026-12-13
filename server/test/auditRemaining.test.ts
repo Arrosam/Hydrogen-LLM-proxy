@@ -230,3 +230,17 @@ describe("M-2: an unedited think_tags echo restores its authenticated generation
     });
   }
 });
+describe("M-3: reasoning of a disabled thinking level is discarded before the replay-required check (ARCH 4.1 step 4, 6.4)", () => {
+  it("delivers the answer alike buffered and streamed", async () => {
+    state.mode = "anthropic";
+    const request = (stream: boolean) => ({ model: "svc-disabled", stream, messages: [{ role: "user", content: "x" }] });
+    const buffered = await call("POST", "/v1/chat/completions", request(false));
+    expect(buffered.status).toBe(200);
+    expect(JSON.parse(buffered.text).choices[0].message.content).toBe(V.ANSWER);
+    const streamed = await call("POST", "/v1/chat/completions", request(true));
+    expect(streamed.status).toBe(200);
+    expect(chatFromSse(streamed.text).content).toBe(V.ANSWER);
+    expect(streamed.text).not.toContain("Stateless continuation with replay-required reasoning");
+    for (const text of [buffered.text, streamed.text]) for (const value of [V.THOUGHT, V.SIG, V.REDACTED]) expect(text).not.toContain(value);
+  });
+});

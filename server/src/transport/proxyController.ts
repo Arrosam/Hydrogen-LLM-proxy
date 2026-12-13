@@ -725,9 +725,11 @@ export class ProxyController {
     // The generation's blocks are captured before any presentation filter, so
     // reasoning the client does not see is still sealed for its producer.
     // Reasoning dropped for a disabled thinking level is not part of the
-    // generation (as on the buffered path): it is removed before capture.
-    const checked = requireAnswer(requireThinkingReplay(value.events, ctx.thinkingFormat, value.family));
-    const events = delivery.observe(value.dropReasoning ? withoutReasoning(checked) : checked);
+    // generation (as on the buffered path): it is discarded first, before the
+    // replay-required check and capture, so identical settings succeed alike
+    // buffered and streamed; presentation-only suppression still follows capture.
+    const kept = value.dropReasoning ? withoutReasoning(value.events) : value.events;
+    const events = delivery.observe(requireAnswer(requireThinkingReplay(kept, ctx.thinkingFormat, value.family)));
     // Shaped BEFORE the tap, so the log records the copy the client actually
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.
