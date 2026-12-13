@@ -86,3 +86,21 @@ export function openCarriers(keyring: ReplayKeyring, token: SealedFor, values: r
 export function recordKinds(records: readonly EnvelopeRecord[]): string[] {
   return records.map(record => record.type === "block" ? record.kind : record.type);
 }
+
+/** A reasoning part as the pre-rewrite fields describe it (coexist until C13). */
+type LegacyPart = Record<string, unknown> & { type: string; text?: string; binding?: unknown };
+const LEGACY_REPLAY_FIELDS = Object.freeze(["origin", "signature", "itemId", "redacted"]);
+
+/**
+ * Oracle of ARCH 9.1 step 2 / D3 for history that has no v2 proof: an unbound
+ * reasoning part loses its legacy replay fields and keeps only its readable
+ * text; an unbound reasoning part with no readable text (redacted, signed-empty)
+ * is removed. Bound parts and every other part are untouched.
+ */
+export function legacyAsText<M extends { content: readonly unknown[] }>(messages: readonly M[]): M[] {
+  return messages.map(message => ({ ...message, content: (message.content as LegacyPart[]).flatMap(part => {
+    if (part.type !== "reasoning" || part.binding) return [part];
+    if (!part.text) return [];
+    return [Object.fromEntries(Object.entries(part).filter(([key]) => !LEGACY_REPLAY_FIELDS.includes(key)))];
+  }) }));
+}

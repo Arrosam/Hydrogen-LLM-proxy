@@ -8,6 +8,7 @@ import { buildStageRequest } from "../src/execution/agentContext";
 import { parseService } from "../src/execution/definition";
 import { runHostedTools } from "../src/execution/hostedToolLoop";
 import { historyItems, historyMessages } from "../src/persistence/conversationHistory";
+import { legacyAsText } from "./fixtures/generation";
 import { GA, citations, drain, message, outputConfig, request, signedTurn, source, type Wire } from "./fixtures/anthropicGa";
 
 const target = { upstreamModel: GA.upstreamModel };
@@ -76,10 +77,16 @@ describe("State Transition TC-43 UC3/UC6 AC3/AC6: origin survives full-history s
     { role: "assistant", content: signedTurn },
     { role: "user", content: [{ type: "text", text: "Continue" }] },
   ] }));
-  it("conversation item roundtrip retains native message authority and origin flag", () => {
+  it("conversation item roundtrip retains native message authority; unproven legacy replay becomes text (ARCH 9.1)", () => {
     const parsed = seed();
     const before = structuredClone(parsed.messages);
-    expect(historyMessages(historyItems(parsed.messages))).toEqual(before);
+    // Client-echoed raw signatures carry no v2 proof: stored history keeps the
+    // native message authority and block order, but the legacy replay fields
+    // become text once (ARCH 9.1 step 2, D3, 0.2 "Raw client signatures").
+    const stored = historyMessages(historyItems(parsed.messages));
+    expect(stored).toEqual(legacyAsText(before));
+    expect(stored[1]).toMatchObject({ anthropic: true });
+    expect(JSON.stringify(stored)).not.toMatch(/opaque-signature|opaque-redacted|second-opaque-signature/);
     expect(parsed.messages).toEqual(before);
   });
   it("full-history stage keeps native messages including origin and block order", () => {
