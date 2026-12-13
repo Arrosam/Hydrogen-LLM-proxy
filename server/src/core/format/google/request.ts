@@ -1,4 +1,4 @@
-// Request rules adapted from @earendil-works/pi-ai@1.5.2 dist/api/google-shared.js (convertMessages,
+// Adapted from @earendil-works/pi-ai@1.5.2 dist/api/google-shared.js (request rules: convertMessages,
 // mapToolChoice, resolveGoogleFunctionCallingMode, supportsGoogleStrictToolSampling) and
 // @deepseek-ai/dsh-llm-pi-ai@0.2.2-rc.5 src/context.ts (mid-conversation system-reminder rule,
 // tool-name recovery) (MIT, Copyright (c) 2025 Mario Zechner; Copyright (c) 2026 Earendil Inc.;
