@@ -1,6 +1,7 @@
 import { buildRequest, buildResponse, parseClientRequest, type IngressReplay } from "../core/format/registry";
 import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../core/ir/content";
 import { ZERO_USAGE } from "../core/ir/usage";
+import { LEGACY_V1 } from "../core/envelope/legacy";
 
 export type HistoryItem = Record<string, unknown>;
 
@@ -9,7 +10,7 @@ export const CONVERSATION_HISTORY = Object.freeze({
   /** Private item field holding the canonical snapshot; never public, never client-supplied. */
   CANONICAL_FIELD: "__hydrogenCanonicalMessages",
   /** Reasoning fields deleted by O5; without a v2 binding they prove nothing (D3). */
-  LEGACY_REASONING_FIELDS: Object.freeze(["origin", "signature", "itemId", "redacted"] as const),
+  LEGACY_REASONING_FIELDS: LEGACY_V1.PART_FIELDS,
   /** Placeholder model/service/id of the internal renders below; never public. */
   RENDER_NAME: "history",
 });

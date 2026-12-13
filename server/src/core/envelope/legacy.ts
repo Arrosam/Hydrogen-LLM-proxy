@@ -12,6 +12,9 @@ export const LEGACY_V1 = Object.freeze({
   PAYLOAD_ENCODING: "base64",
   TEXT_ENCODING: "utf8",
   REASONING_TYPE: "reasoning",
+  /** Pre-rewrite reasoning-part replay fields deleted by O5 (ARCH §2.4); a
+   * value in one of them proves nothing about its producer (D3). */
+  PART_FIELDS: Object.freeze(["origin", "signature", "itemId", "redacted"] as const),
 });
 
 /** Whether a client value is a v1 envelope of either kind. */

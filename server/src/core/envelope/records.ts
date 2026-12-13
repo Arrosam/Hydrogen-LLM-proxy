@@ -4,6 +4,7 @@ import type { Family } from "../ir/params";
 import type { AssistantSource, BlockBinding, CallBinding, PartReplay, PartReplayKind, REPLAY_PROTOCOL,
   ResponsesReplayItemKind } from "../ir/producer";
 import { ENVELOPE_LIMITS, FRAGMENT_SLICE_BYTES, MAX_FRAME_PLAINTEXT_BYTES } from "./limits";
+import { LEGACY_V1 } from "./legacy";
 
 /**
  * Compile-checked mirrors of core/ir constants the record validator needs at
@@ -75,8 +76,7 @@ const RESPONSES_ITEM_PART_KIND: Readonly<Record<ResponsesReplayItemKind, BlockKi
 
 /** Fields never part of a part's public value: ownership, local provenance,
  * presentation hints and the pre-rewrite replay fields. */
-const NON_PUBLIC_PART_FIELDS: readonly string[] = ["binding", "hydrogenTool", "cacheControl", "anthropic", "origin", "signature",
-  "itemId", "redacted"];
+const NON_PUBLIC_PART_FIELDS: readonly string[] = ["binding", "hydrogenTool", "cacheControl", "anthropic", ...LEGACY_V1.PART_FIELDS];
 
 export interface SealedProducer {
   protocol: Family;

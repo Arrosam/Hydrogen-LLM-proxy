@@ -1,10 +1,11 @@
 import type { ReasoningPart } from "../ir/content";
+import { LEGACY_V1 } from "../envelope/legacy";
 
 /** Client replay metadata preserves block boundaries, text and signature origin.
  * Envelopes are decoded at ingress; only native signatures reach an upstream.
  * The old redacted-only envelope remains readable for existing conversations.
  * Chat clients must retain reasoning_details to replay signed thinking. */
-const PREFIX = "hydrogen-redacted-thinking-v1:";
+const PREFIX = LEGACY_V1.REDACTED_PREFIX;
 
 interface Envelope {
   /** The opaque bytes Anthropic issued (`redacted_thinking.data`). */
@@ -42,7 +43,7 @@ export function decodeRedacted(value: string): Pick<ReasoningPart, "redacted" | 
   }
 }
 
-const REASONING_PREFIX = "hydrogen-reasoning-v1:";
+const REASONING_PREFIX = LEGACY_V1.REASONING_PREFIX;
 
 /** Client-only replay envelope. It must be decoded before any upstream render. */
 export function encodeReasoning(part: ReasoningPart): string {

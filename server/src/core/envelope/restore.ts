@@ -2,7 +2,7 @@ import type { ContentPart, Message } from "../ir/content";
 import type { AssistantSource, BlockBinding } from "../ir/producer";
 import type { ReplayKeyring } from "../../security/replayKeys";
 import { ENVELOPE_LIMITS } from "./limits";
-import { isLegacyValue, legacyReasoningText } from "./legacy";
+import { isLegacyValue, LEGACY_V1, legacyReasoningText } from "./legacy";
 import { BLOCK_KINDS, RECORD_SCHEMA, STRING_KINDS, joinFragments, parseRecord, publicValue, sameProducer, sha256, sourceOf,
   type BlockDescriptor, type BlockKind, type BlockRecord, type EndRecord, type FragmentRecord } from "./records";
 import { EnvelopeCipher, sealerFactory } from "./seal";
@@ -77,7 +77,7 @@ interface Generation {
 type Resolved = Array<ContentPart | null>;
 
 /** Pre-rewrite replay fields and ownership a client part may carry; never trusted. */
-const UNTRUSTED_PART_FIELDS = ["binding", "origin", "signature", "itemId", "redacted"] as const;
+const UNTRUSTED_PART_FIELDS = ["binding", ...LEGACY_V1.PART_FIELDS] as const;
 
 function emptyReport(): RestoreReport {
   return { carriers: 0, rejected: 0, ignored: 0, generations: 0, restoredBlocks: 0, degradedRuns: 0, legacyTexts: 0 };
