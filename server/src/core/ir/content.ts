@@ -6,8 +6,12 @@
  * whether it is the client's (ingress) or the upstream's (egress) side.
  */
 
+import { randomBytes } from "node:crypto";
 import type { Family } from "./params";
-import type { AssistantSource, BlockBinding } from "./producer";
+import {
+  isRedacted, REPLAY_PROTOCOL, type AssistantSource, type BlockBinding, type CallBinding, type PartReplay,
+} from "./producer";
+import type { CarrierRef } from "../envelope/types";
 
 /**
  * Ownership of an assistant part (ARCH §2.3). Every assistant content kind can
@@ -276,6 +280,12 @@ export function toolCallsOf(parts: ContentPart[]): Array<{ id: string; name: str
 /**
  * Merge consecutive same-role messages into one (Anthropic requires strictly
  * alternating user/assistant turns; OpenAI is lenient). Also drops empty messages.
+ *
+ * Generation-aware (ARCH §2.6): each part keeps its own binding, so ownership
+ * and generation boundaries survive the merge at part level. The message-level
+ * `source` convenience survives only while the merged message is still ONE
+ * homogeneous generation; merging another generation, or unbound input, into a
+ * sourced message removes it rather than extend a trusted generation.
  */
 export function normalizeMessages(messages: Message[]): Message[] {
   const out: Message[] = [];
@@ -284,13 +294,35 @@ export function normalizeMessages(messages: Message[]): Message[] {
     if (m.content.length === 0) continue;
     const last = out[out.length - 1];
     if (last && !last.anthropic && last.role === m.role) {
+      const source = sameGeneration(last, m) ? last.source : undefined;
       last.content.push(...m.content);
       if (!last.name && m.name) last.name = m.name;
+      if (source) last.source = source;
+      else delete last.source;
     } else {
-      out.push({ role: m.role, content: [...m.content], ...(m.name ? { name: m.name } : {}) });
+      out.push({ role: m.role, content: [...m.content], ...(m.name ? { name: m.name } : {}), ...(m.source ? { source: m.source } : {}) });
     }
   }
   return out;
+}
+
+/** Generation turns the bound parts of a message belong to. */
+function generationTurns(message: Message): Set<string> {
+  const turns = new Set<string>();
+  for (const part of message.content) if ("binding" in part && part.binding) turns.add(part.binding.turn);
+  return turns;
+}
+
+/** Two sourced messages of one generation: equal producers and, across both,
+ * at most one generation turn on their bound parts. */
+function sameGeneration(a: Message, b: Message): boolean {
+  if (!a.source || !b.source || !sameSource(a.source, b.source)) return false;
+  return new Set([...generationTurns(a), ...generationTurns(b)]).size <= 1;
+}
+
+function sameSource(a: AssistantSource, b: AssistantSource): boolean {
+  return a.protocol === b.protocol && a.provider === b.provider && a.model === b.model &&
+    a.prefixDigest === b.prefixDigest && a.outcome === b.outcome;
 }
 
 /**
@@ -356,4 +388,140 @@ export function orderReasoningFirst(messages: Message[]): Message[] {
       ],
     };
   });
+}
+
+// --- generation bindings (ARCH §2.3, §2.5, §4.1 step 4) -------------------
+
+/**
+ * Placeholders of a PENDING binding: replay the stream collector captured
+ * before execution knows the generation. Internal to `core/ir`: codecs never
+ * write a binding; execution stamps it exactly once ({@link stampGeneration}).
+ * The empty provider key can never equal a real one (ARCH §3), so a pending
+ * binding that escaped stamping is foreign under D2, never owned.
+ */
+export const PENDING_BINDING = Object.freeze({ provider: "", model: "", turn: "", ordinal: -1 });
+
+/** Random bytes in a generation turn id (128 bits, ARCH §6.1). */
+export const GENERATION_TURN_BYTES = 16;
+const GENERATION_TURN_ENCODING = "hex";
+
+/** A fresh random generation id for one upstream generation. */
+export function newGenerationTurn(): string {
+  return randomBytes(GENERATION_TURN_BYTES).toString(GENERATION_TURN_ENCODING);
+}
+
+/** True while execution has not stamped the binding with its generation. */
+export function isPendingBinding(binding: BlockBinding): boolean {
+  return binding.turn === PENDING_BINDING.turn;
+}
+
+/**
+ * Combine one replay fragment with what a block already holds (ARCH §2.5):
+ * fields of the same kind combine, the last defined update of a field wins
+ * (an early Responses item id plus late encrypted content), and a different
+ * kind replaces the earlier one. Empty strings are data, never "absent".
+ */
+export function mergeReplay(previous: PartReplay | undefined, next: PartReplay): PartReplay {
+  if (!previous || previous.kind !== next.kind) return next;
+  const defined = Object.entries(next).filter(([, value]) => value !== undefined);
+  return { ...previous, ...Object.fromEntries(defined) } as PartReplay;
+}
+
+/** The binding after a replay fragment arrives for its part. A stamped binding
+ * keeps its generation; otherwise the binding stays pending. */
+export function replayBinding(binding: BlockBinding | undefined, replay: PartReplay): BlockBinding {
+  const merged = mergeReplay(binding?.replay, replay);
+  if (binding && !isPendingBinding(binding)) return { ...binding, replay: merged };
+  const { provider, model, turn, ordinal } = PENDING_BINDING;
+  return { source: { protocol: REPLAY_PROTOCOL[merged.kind], provider, model }, turn, ordinal, replay: merged };
+}
+
+/** The part without ownership: for a transform that changes its meaning. */
+export function withoutBinding<P extends ContentPart>(part: P): P {
+  if (!("binding" in part)) return part;
+  const { binding: _binding, ...rest } = part as P & BoundPart;
+  return rest as P;
+}
+
+/** Redacted reasoning by either the binding or the pre-rewrite flag (which
+ * coexists until card C13). */
+export function isRedactedReasoning(part: ContentPart): boolean {
+  return part.type === "reasoning" && (part.redacted === true || isRedacted(part));
+}
+
+/** Content kinds that can carry a binding. */
+export type BindablePart = Exclude<ContentPart, ToolResultPart | ServerToolResultPart>;
+
+/** Parts a generation stamp binds: assistant output the upstream produced. Tool
+ * results are not assistant output, and Hydrogen-executed presentations
+ * (server tool results, calls carrying private execution provenance) were not
+ * produced by the upstream. */
+export function isUpstreamOutput(part: ContentPart): part is BindablePart {
+  return part.type !== "tool_result" && part.type !== "server_tool_result" &&
+    !(part.type === "tool_use" && part.hydrogenTool);
+}
+
+/** Call identity at capture: the producer's id is both the native id and,
+ * until a later stage assigns a short handle, the public one. */
+function callBindingOf(part: ToolUsePart): CallBinding {
+  return { publicId: part.id, nativeId: part.id, ...(part.argumentsText !== undefined ? { argumentsText: part.argumentsText } : {}) };
+}
+
+/** A Responses group key is the codec's provisional association; once bound it
+ * is the canonical ordinal of the group's first member (ARCH §2.3). `groups`
+ * maps keys to those ordinals for one generation. */
+export function groupedReplay(replay: PartReplay, ordinal: number, groups: Map<number, number>): PartReplay {
+  if (replay.kind !== "responses_item") return replay;
+  if (!groups.has(replay.group)) groups.set(replay.group, ordinal);
+  return { ...replay, group: groups.get(replay.group)! };
+}
+
+/** The binding of one captured block of the generation `source` / `turn`.
+ * Replay survives only when its kind belongs to the producer's protocol: an
+ * invalid binding never leaves an apparently owned part behind. */
+export function generationBinding(
+  part: BindablePart, replay: PartReplay | undefined, source: AssistantSource, turn: string, ordinal: number,
+): BlockBinding {
+  const owned = replay && REPLAY_PROTOCOL[replay.kind] === source.protocol ? replay : undefined;
+  return { source, turn, ordinal, ...(owned ? { replay: owned } : {}),
+    ...(part.type === "tool_use" ? { call: callBindingOf(part) } : {}) };
+}
+
+/**
+ * Bind every upstream-produced part of ONE generation to its actual producer
+ * (ARCH §4.1 step 4). The ordinal is the part's canonical position. An already
+ * stamped binding is historical and never restamped. Returns a copy.
+ */
+export function stampGeneration(content: readonly ContentPart[], source: AssistantSource, turn: string): ContentPart[] {
+  const groups = new Map<number, number>();
+  return content.map((part, ordinal) => {
+    if (!isUpstreamOutput(part) || (part.binding && !isPendingBinding(part.binding))) return part;
+    const replay = part.binding?.replay && groupedReplay(part.binding.replay, ordinal, groups);
+    return { ...part, binding: generationBinding(part, replay, source, turn, ordinal) };
+  });
+}
+
+// --- client carrier runs (ARCH §6.4 step 1) --------------------------------
+
+/**
+ * Collects client carrier values with their provisional run association. A
+ * run is the 0-based index of an assistant/model wire message among the
+ * request's assistant messages, counted on the RAW wire before
+ * {@link normalizeMessages} merges anything. Every codec counts through this
+ * one helper so the association means the same on all four client protocols.
+ */
+export class CarrierRuns {
+  private next = 0;
+
+  constructor(private readonly sink?: CarrierRef[]) {}
+
+  /** Call once per raw assistant/model wire message, in wire order. */
+  open(): number {
+    return this.next++;
+  }
+
+  /** Record one carrier value of `run`; `directPart` is absent for a companion. */
+  add(run: number, value: string, directPart?: number): void {
+    this.sink?.push({ run, value, ...(directPart !== undefined ? { directPart } : {}) });
+  }
 }

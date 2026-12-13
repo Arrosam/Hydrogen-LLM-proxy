@@ -1,6 +1,6 @@
 import { genId } from "../util/ids";
 import { isDeepStrictEqual } from "node:util";
-import type { ContentPart, Message, ServerToolResultPart, Tool, ToolChoice, ToolResultPart, ToolUsePart } from "../core/ir/content";
+import { isRedactedReasoning, type ContentPart, type Message, type ServerToolResultPart, type Tool, type ToolChoice, type ToolResultPart, type ToolUsePart } from "../core/ir/content";
 import type { Family } from "../core/ir/params";
 import type { Request } from "../core/ir/request";
 import { buildRequest, parseRequest } from "../core/format/registry";
@@ -637,7 +637,7 @@ export function serverToolResponseContent(
     }
     if (message.role !== "assistant") continue;
     for (const part of message.content) {
-      if (part.type === "reasoning" && part.redacted) continue;
+      if (isRedactedReasoning(part)) continue;
       if (part.type === "tool_use") {
         // A call this run executed becomes the round trip that replaced it; a
         // client tool call, and a call a pause declined, keep their own shape.
