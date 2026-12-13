@@ -75,6 +75,16 @@ function cases(family: Family): string[] {
   return existsSync(dir) ? readdirSync(dir).filter(d => existsSync(join(dir, d, FILES.CLIENT_REQUEST))).sort() : [];
 }
 
+/** The Responses goldens record only the replay fields of each native item
+ * (id, summary, encrypted_content); the upstream view of an item adds derived
+ * fields (text, call_id, arguments). Every recorded field must match exactly,
+ * item for item; the count must match too. */
+const PARTIAL_GOLDEN: Family = "openai_responses";
+function onGoldenFields(actual: Json[] | undefined, golden: Json[]): Json[] | undefined {
+  if (!actual || actual.length !== golden.length) return actual;
+  return actual.map((item, i) => Object.fromEntries(Object.keys(golden[i]!).map(key => [key, item[key]])));
+}
+
 describe("T1 golden fixtures per protocol", () => {
   for (const family of FAMILIES) describe(family, () => {
     for (const name of cases(family)) {
@@ -128,7 +138,8 @@ describe("T1 golden fixtures per protocol", () => {
         const listKey = family === "openai_responses" ? "input" : family === "google_generative_ai" ? "contents" : "messages";
         const next = { ...request, [listKey]: [...request[listKey], ...echo, ...tailWire[listKey].filter((m: Json) => m.role !== "system")] };
         const { body } = await h.egress(h.ingest(family, next).data, h.target(family));
-        expect(UPSTREAMS[family].generations(body).at(-1)).toEqual(native);
+        const replayed = UPSTREAMS[family].generations(body).at(-1) as Json[] | undefined;
+        expect(family === PARTIAL_GOLDEN ? onGoldenFields(replayed, native as Json[]) : replayed).toEqual(native);
         expect(hydrogenSyntax(body)).toEqual([]);
       });
     }

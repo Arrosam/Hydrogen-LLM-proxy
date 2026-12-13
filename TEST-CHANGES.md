@@ -207,3 +207,9 @@ Not in this session's scope and still `it.todo` (50): `replayMigration.test.ts` 
 - Placeholders written: 4 T8 (3 C9 + 1 C7/C12), 7 C9 (T3 1, T4 4, T7 2), 12 C10 (T6 11, T4 1).
 - Cards enabled: C7, C8.
 - Product defects: 9 (D-1 .. D-10 without D-4); 99 server tests fail on them, 0 failures otherwise.
+
+### Follow-up after the manager's D-3 ruling (test-side)
+
+| # | Test | File | Before | After | ARCH |
+|---|---|---|---|---|---|
+| F1-F2 | T1 golden fixtures per protocol > openai_responses > reasoning-encrypted-only / reasoning-summary-encrypted: the echoed response opens to the exact native blocks for the same producer | `server/test/protocolGolden.test.ts` | the upstream VIEW of the replayed items (which adds derived `text`, `call_id`, `arguments`) was compared with `toEqual` to a golden that records only the replay fields (`id`, `summary`, `encrypted_content`; message `id`), so it could never pass even with a correct product. | for `openai_responses` only (the one protocol whose goldens are partial), each replayed item is projected onto exactly the golden item's fields, and those fields and the item count must match exactly; the other protocols keep full `toEqual`. Verified to pass on a local preview merge of `fix/defects-d` (`b46bfb8`) into this branch; on `5ad5065` they still fail on D-3. | 5.3, 6.2 row 3 |
