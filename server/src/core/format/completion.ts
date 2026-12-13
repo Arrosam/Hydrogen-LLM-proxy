@@ -1,5 +1,4 @@
 import { chatReasoningDetails, parseChatReasoningDetails } from "./reasoningBridge";
-import { parseToolArguments } from "../ir/toolArguments";
 import type { ReasoningPart } from "../ir/content";
 import { isRedacted, type BlockBinding } from "../ir/producer";
 import { CHAT_REASONING_FIELDS, type ChatReasoningField } from "../context/policy";
@@ -11,6 +10,7 @@ import { providerErrorEvent } from "../upstream/providerError";
 import type { RenderTarget } from "../ir/request";
 import { Response, type RenderOptions } from "../ir/response";
 import {
+  CarrierRuns,
   normalizeMessages,
   stripStaleReasoning,
   textOf,
@@ -24,7 +24,7 @@ import {
 } from "../ir/content";
 import { asEffortLevel, type GenerationParams, type ResponseFormat, type ThinkingLevel } from "../ir/params";
 import { ThinkingPolicy } from "../ir/thinking";
-import { frameData, parseSSE, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
+import { collectEvents, frameData, parseSSE, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
@@ -276,6 +276,7 @@ function* contentPartEvents(parts: ContentPart[], blocks: ChatStreamBlocks): Gen
   for (const p of parts) {
     if (p.type === "text" && p.text) yield { type: "text_delta", text: p.text, index: blocks.text() };
     else if (p.type === "reasoning" && p.text) yield* blocks.reasoning({ [REASONING_FIELDS[0]]: p.text });
+    else if (p.type !== "text" && p.type !== "reasoning") yield { type: "content_part", index: blocks.native(), part: p };
   }
 }
 
@@ -594,6 +595,11 @@ class ChatStreamBlocks {
     yield { type: "reasoning_stop", index, ...meta };
   }
 
+  /** A fresh index for a block that arrives complete. */
+  native(): number {
+    return this.next++;
+  }
+
   /** The answer-text block's index. */
   text(): number {
     this.textBlock ??= this.next++;
@@ -622,6 +628,35 @@ class ChatStreamBlocks {
   }
 }
 
+/**
+ * Canonical events of one Chat delta -- or of a whole buffered message, which is
+ * one complete delta. Native reasoning fields come first, matching buffered
+ * parsing, so an inline decoder does not mistake a literal tag in the answer for
+ * a second thinking channel. A call without `index` (buffered bodies) is
+ * addressed by its array position.
+ */
+function* deltaEvents(delta: Record<string, unknown>, blocks: ChatStreamBlocks): Generator<StreamEvent> {
+  yield* blocks.reasoning(delta);
+  // `content` is a string on every mainstream server, but SOME deltas carry
+  // parts; preserving both shapes avoids silently dropping the answer.
+  if (typeof delta.content === "string") {
+    if (delta.content) yield { type: "text_delta", text: delta.content, index: blocks.text() };
+  } else if (Array.isArray(delta.content)) {
+    yield* contentPartEvents(coerceContentToParts(delta.content), blocks);
+  }
+  if (typeof delta.refusal === "string" && delta.refusal) yield { type: "text_delta", text: delta.refusal, index: blocks.text() };
+  const toolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+  for (const [position, tc] of toolCalls.entries()) {
+    if (!tc || typeof tc !== "object") continue;
+    const call = tc as Record<string, unknown>;
+    const fn = (call.function ?? {}) as Record<string, unknown>;
+    const index = blocks.tool(typeof call.index === "number" ? call.index : position, Boolean(call.id || fn.name));
+    if (index.started) yield { type: "tool_start", index: index.block, id: String(call.id ?? genId("call")), name: String(fn.name ?? ""), family: "openai_completion" };
+    const args = typeof fn.arguments === "string" || fn.arguments == null ? fn.arguments : JSON.stringify(fn.arguments);
+    if (args) yield { type: "tool_args_delta", index: index.block, delta: args };
+  }
+}
+
 // --- request subclass ----------------------------------------------------
 
 export class OpenAICompletionRequest extends WireRequest {
@@ -631,9 +666,7 @@ export class OpenAICompletionRequest extends WireRequest {
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
     const systemChunks: string[] = [];
     const messages: Message[] = [];
-    // CarrierRef.run: 0-based index of the assistant wire message among the
-    // request's assistant messages, counted before normalizeMessages merges.
-    let assistantRun = 0;
+    const runs = new CarrierRuns(opts?.carriers);
 
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== "object") continue;
@@ -660,12 +693,12 @@ export class OpenAICompletionRequest extends WireRequest {
       const name = typeof msg.name === "string" && msg.name ? msg.name : undefined;
       if (role === "assistant") {
         const content = coerceContentToParts(msg.content);
-        const run = assistantRun++;
+        const run = runs.open();
         // Hydrogen carriers are extracted before anything else and never reach
         // the model input, whether or not they will verify.
         const details = detailsOf(msg.reasoning_details);
         for (const detail of details) {
-          if (isCarrierDetail(detail) && typeof detail.data === "string") opts?.carriers?.push({ run, value: detail.data });
+          if (isCarrierDetail(detail) && typeof detail.data === "string") runs.add(run, detail.data);
         }
         const native = details.filter(detail => !isCarrierDetail(detail));
         // Pre-rewrite v1 envelopes keep their old decoding until card C13
@@ -811,47 +844,20 @@ export class OpenAICompletionResponse extends Response {
     const choice = (choices[0] ?? {}) as Record<string, unknown>;
     const message = (choice.message ?? {}) as Record<string, unknown>;
 
-    const content: ContentPart[] = [];
-    const reasoning = firstReasoningField(message);
-    const replay = parseChatReasoningDetails(message.reasoning_details);
-    if (replay.length) content.push(...replay);
-    else if (reasoning) content.push({ type: "reasoning", text: reasoning });
-    if (typeof message.content === "string" && message.content) {
-      content.push({ type: "text", text: message.content });
-    } else if (Array.isArray(message.content)) {
-      content.push(...coerceContentToParts(message.content));
-    }
-    const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-    for (const tc of toolCalls) {
-      if (!tc || typeof tc !== "object") continue;
-      const call = tc as Record<string, unknown>;
-      const fn = (call.function ?? {}) as Record<string, unknown>;
-      const parsed = parseToolArguments(fn.arguments);
-      content.push({
-        type: "tool_use",
-        id: String(call.id ?? genId("call")),
-        name: String(fn.name ?? ""),
-        input: parsed,
-        // Keep the exact bytes only when re-serializing the parsed value would
-        // change them (key order, number spelling, values JSON cannot round-trip
-        // like 1e400); otherwise the canonical shape stays minimal.
-        ...(typeof fn.arguments === "string" && fn.arguments !== JSON.stringify(parsed) ? { argumentsText: fn.arguments, argumentsOrigin: "openai_completion" as const } : {}),
-      });
-    }
-
-    if (typeof message.refusal === "string" && message.refusal) {
-      content.push({ type: "text", text: message.refusal });
-    }
-    const usage = (body.usage ?? {}) as Record<string, unknown>;
-    return new OpenAICompletionResponse({
-      id: String(body.id ?? genId("chatcmpl")),
-      model: String(body.model ?? ""),
-      created: numOrUndef(body.created) ?? nowSeconds(),
-      content,
-      stopReason: finishReasonToStop(choice.finish_reason as string | null),
-      ...(choice.logprobs && typeof choice.logprobs === "object" ? { logprobs: choice.logprobs as Record<string, unknown> } : {}),
-      usage: parseOpenAiUsage(usage, OPENAI_COMPLETION_USAGE_KEYS),
-    });
+    // The buffered body is one complete delta: the same events as a stream,
+    // assembled by the shared collector, so native replay rides on the same
+    // block-closing events (manager ruling 1; the tool argument bytes are kept
+    // by the collector exactly as for streams).
+    const blocks = new ChatStreamBlocks();
+    const { data } = collectEvents([
+      { type: "start", id: String(body.id ?? genId("chatcmpl")), model: String(body.model ?? ""), created: numOrUndef(body.created) ?? nowSeconds() },
+      ...(choice.logprobs && typeof choice.logprobs === "object" ? [{ type: "logprobs" as const, value: choice.logprobs as Record<string, unknown> }] : []),
+      ...deltaEvents(message, blocks),
+      ...blocks.close(),
+      { type: "finish", stopReason: finishReasonToStop(choice.finish_reason as string | null),
+        usage: parseOpenAiUsage((body.usage ?? {}) as Record<string, unknown>, OPENAI_COMPLETION_USAGE_KEYS) },
+    ]);
+    return new OpenAICompletionResponse(data);
   }
 
   renderSelf(model: string, opts?: RenderOptions): Record<string, unknown> {
@@ -936,29 +942,7 @@ export class OpenAICompletionResponse extends Response {
       const delta = (choice.delta ?? {}) as Record<string, unknown>;
       if (choice.logprobs && typeof choice.logprobs === "object") yield { type: "logprobs", value: choice.logprobs as Record<string, unknown> };
 
-      // A frame can contain both native reasoning and answer text. Emit native
-      // fields first, matching buffered parsing, so an inline decoder does not
-      // mistake a literal tag in that answer for a second thinking channel.
-      yield* blocks.reasoning(delta);
-
-      // `content` is a string on every mainstream server, but SOME deltas carry
-      // parts; preserving both shapes avoids silently dropping the answer.
-      if (typeof delta.content === "string") {
-        if (delta.content) yield { type: "text_delta", text: delta.content, index: blocks.text() };
-      } else if (Array.isArray(delta.content)) {
-        yield* contentPartEvents(coerceContentToParts(delta.content), blocks);
-      }
-      if (typeof delta.refusal === "string" && delta.refusal) yield { type: "text_delta", text: delta.refusal, index: blocks.text() };
-
-      const toolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
-      for (const tc of toolCalls) {
-        if (!tc || typeof tc !== "object") continue;
-        const call = tc as Record<string, unknown>;
-        const fn = (call.function ?? {}) as Record<string, unknown>;
-        const index = blocks.tool(typeof call.index === "number" ? call.index : 0, Boolean(call.id || fn.name));
-        if (index.started) yield { type: "tool_start", index: index.block, id: String(call.id ?? genId("call")), name: String(fn.name ?? ""), family: "openai_completion" };
-        if (typeof fn.arguments === "string" && fn.arguments) yield { type: "tool_args_delta", index: index.block, delta: fn.arguments };
-      }
+      yield* deltaEvents(delta, blocks);
 
       if (choice.finish_reason === "error") {
         yield providerErrorEvent(choice.error ?? chunk.error ?? { message: "Upstream terminated generation with finish_reason:error" }, usage);
@@ -1005,12 +989,22 @@ export class OpenAICompletionResponse extends Response {
     let reasoningPart: ReasoningPart | undefined;
     let reasoningIndex = 0;
     const toolOrdinals = new ToolOrdinals();
+    // Sealing needs both the generation's accumulator and its writer; without
+    // them the stream renders exactly as before (no private bytes).
+    const blocks = ctx.sealer ? ctx.blocks : undefined;
+    const sealer = blocks ? ctx.sealer : undefined;
 
     const chunk = (payload: Record<string, unknown>): string =>
       `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, ...payload })}\n\n`;
+    /** One appended `reasoning_details` delta of carrier entries, with detail
+     * indexes increasing across the stream, independent of tool indexes. */
+    const carriers = (values: readonly string[]): string[] => values.length
+      ? [chunk({ choices: [{ index: 0, delta: { [CHAT_DETAILS.FIELD]: values.map(v => carrierDetail(v, reasoningIndex++)) }, finish_reason: null }] })]
+      : [];
 
     for await (const ev of events) {
       assertStreamFamily(ev, "openai_completion");
+      const sealed = blocks && sealer ? blocks.accept(ev).flatMap(block => sealer.closeBlock(block.part, block.binding)) : [];
       switch (ev.type) {
         case "start":
           id = ev.id || id;
@@ -1027,6 +1021,8 @@ export class OpenAICompletionResponse extends Response {
           reasoningPart = { type: "reasoning", text: "", origin: ev.origin, itemId: ev.id, signature: ev.signature, redacted: ev.redacted };
           break;
         case "reasoning_stop": {
+          if (sealer) break;
+          // Pre-rewrite v1 client replay; card C13 removes it.
           const p: ReasoningPart = { ...reasoningPart, type: "reasoning", text: reasoningPart?.text ?? "", origin: ev.origin ?? reasoningPart?.origin, signature: ev.signature ?? reasoningPart?.signature, itemId: ev.id ?? reasoningPart?.itemId, redacted: ev.redacted ?? reasoningPart?.redacted };
           if (p.text || p.signature || p.redacted) {
             const detail = chatReasoningDetails([p])[0] as Record<string, unknown>;
@@ -1062,6 +1058,9 @@ export class OpenAICompletionResponse extends Response {
           // to tell a complete response from a cut-off one; relay() aborts the
           // connection instead, which every HTTP client surfaces as an error.
           if (ev.incomplete || ev.error) return;
+          // Late records, then the end record, before finish_reason (ARCH §6.3).
+          yield* carriers(sealed);
+          if (blocks && sealer) yield* carriers(sealer.finish(blocks.retainedOrdinals()));
           yield chunk({ choices: [{ index: 0, delta: {}, finish_reason: stopToFinishReason(ev.stopReason) }] });
           if (ev.usage) {
             yield chunk({ choices: [], usage: renderOpenAiUsage(ev.usage, OPENAI_COMPLETION_USAGE_KEYS) });
@@ -1069,6 +1068,7 @@ export class OpenAICompletionResponse extends Response {
           yield "data: [DONE]\n\n";
           break;
       }
+      if (ev.type !== "finish") yield* carriers(sealed);
     }
   }
 }
