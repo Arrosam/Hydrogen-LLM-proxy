@@ -269,3 +269,14 @@ describe("M-4: normalization preserves boundaries between authenticated generati
     expect(parsed.request.messages.filter(m => m.role === "assistant")).toHaveLength(1);
   });
 });
+describe("N-1: an empty assistant item receives its raw run position (ARCH 6.4)", () => {
+  it("counts an empty Responses assistant message item like every other assistant-side item", async () => {
+    const { OpenAIResponsesRequest } = await import("../src/core/format/responses");
+    const carriers: Array<{ run: number }> = [];
+    const companion = Buffer.concat([Buffer.from("HYr2"), Buffer.alloc(60, 1)]).toString("base64");
+    const parsed = OpenAIResponsesRequest.parse({ input: [{ role: "user", content: "x" }, { type: "message", role: "assistant", content: [] },
+      { role: "user", content: "y" }, { type: "reasoning", summary: [], encrypted_content: companion }] }, undefined, { carriers, raw: true });
+    expect(parsed.messages.map((m: { role: string }) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(carriers).toEqual([{ run: 1, value: companion }]);
+  });
+});
