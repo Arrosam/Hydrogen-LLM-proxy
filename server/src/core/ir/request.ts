@@ -1,7 +1,7 @@
 import type { Family, GenerationParams, RequestOverrides } from "./params";
 import type { AnthropicVersion } from "../format/anthropicVersion";
 import { mergeParams } from "./params";
-import type { Message, Tool, ToolChoice } from "./content";
+import { normalizeMessages, type Message, type Tool, type ToolChoice } from "./content";
 import type { SendTarget, Transport } from "../upstream/transport";
 import type { RelayResult, SendResult } from "../upstream/outcome";
 import type { CarrierRef } from "../envelope/types";
@@ -53,6 +53,15 @@ export interface ParseOptions {
    * normalization (ARCH §6.4 step 1). Absent = the parser still removes carrier
    * syntax but reports nothing. */
   carriers?: CarrierRef[];
+  /** Return the messages as on the wire, unnormalized: the caller restores the
+   * carriers on them first (each `CarrierRef.run` counts raw assistant wire
+   * messages) and normalizes after (ARCH §2.6). */
+  raw?: boolean;
+}
+
+/** A codec's parsed message list: raw for a caller that restores first, else normalized. */
+export function parsedMessages(messages: Message[], opts?: ParseOptions): Message[] {
+  return opts?.raw ? messages : normalizeMessages(messages);
 }
 
 /**

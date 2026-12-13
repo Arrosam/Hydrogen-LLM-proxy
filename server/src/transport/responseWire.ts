@@ -1,7 +1,8 @@
 import { historyItems } from "../persistence/conversationHistory";
 import type { Family } from "../core/format/family";
-import { serializeStream } from "../core/format/registry";
-import type { Message } from "../core/ir/content";
+import { buildResponse, serializeStream, type PublicCallIds } from "../core/format/registry";
+import { stampedBinding, type ContentPart, type Message } from "../core/ir/content";
+import type { BlockBinding } from "../core/ir/producer";
 import type { Response } from "../core/ir/response";
 import { fabricateStream } from "../core/ir/stream";
 import type { ThinkingFormat } from "../core/ir/thinkingFormat";
@@ -31,15 +32,16 @@ class PresentedBlocks extends BlockAccumulator {
   /** Earlier finalized blocks the serializer has not received yet (hidden ones). */
   private readonly earlier: BoundBlock[] = [];
 
-  constructor(private readonly captured: BlockAccumulator) {
+  constructor(private readonly captured: BlockAccumulator, private readonly calls: PublicCallIds) {
     super(() => undefined);
   }
 
-  /** Tap on the unfiltered event stream. */
+  /** Tap on the unfiltered event stream. Calls are captured by their native
+   * ids: a fabricated stream of a stamped response already shows handles. */
   async *observe(events: AsyncIterable<StreamEvent>): AsyncGenerator<StreamEvent> {
     for await (const ev of events) {
       this.earlier.push(...this.latest);
-      this.latest = this.captured.accept(ev);
+      this.latest = this.captured.accept(this.calls.nativeEvent(ev));
       yield ev;
     }
   }
@@ -70,9 +72,48 @@ export interface GenerationDelivery {
  * call handles) and, when a sealer is supplied, its sealed carriers (ARCH §6.3). */
 export function generationDelivery(base: StreamContext, generation: Generation | undefined, sealerFor?: SealerFor): GenerationDelivery {
   if (!generation) return { ctx: base, observe: events => events };
-  const blocks = new PresentedBlocks(new BlockAccumulator(generationBinder(generation.source, generation.turn)));
+  const blocks = new PresentedBlocks(new BlockAccumulator(generationBinder(generation.source, generation.turn)), generation.calls);
   const sealer = sealerFor?.(generation);
   return { ctx: { ...base, blocks, ...(sealer ? { sealer } : {}) }, observe: events => blocks.observe(events) };
+}
+
+/**
+ * The buffered counterpart of {@link PresentedBlocks}: the client body renders
+ * the presented copy, but every record is sealed from the captured content
+ * (ARCH §2.5, §6.3 "Fabricated streams and direct JSON must restore the same
+ * retained blocks"). A shown block is sealed with its captured value; at
+ * finish, each captured block the client does not see travels as a companion
+ * and the end record covers them all.
+ */
+class PresentedSealer implements ClientReplaySealer {
+  /** Captured bound blocks not sealed yet, by ordinal, in canonical order. */
+  private readonly unsealed = new Map<number, { part: ContentPart; binding: BlockBinding }>();
+
+  constructor(private readonly inner: ClientReplaySealer, captured: readonly ContentPart[]) {
+    for (const part of captured) {
+      const binding = stampedBinding(part);
+      if (binding) this.unsealed.set(binding.ordinal, { part, binding });
+    }
+  }
+
+  closeBlock(part: ContentPart, binding: BlockBinding): readonly string[] {
+    const captured = this.unsealed.get(binding.ordinal);
+    this.unsealed.delete(binding.ordinal);
+    return captured ? this.inner.closeBlock(captured.part, captured.binding) : this.inner.closeBlock(part, binding);
+  }
+
+  finish(retainedOrdinals: readonly number[]): readonly string[] {
+    const hidden = [...this.unsealed.values()];
+    this.unsealed.clear();
+    return [...hidden.flatMap(({ part, binding }) => this.inner.closeBlock(part, binding)),
+      ...this.inner.finish([...retainedOrdinals, ...hidden.map(({ binding }) => binding.ordinal)])];
+  }
+}
+
+/** The sealer of a buffered render of `presented`, a presentation copy of
+ * `captured`: unchanged content seals as rendered. */
+export function presentedSealer(sealer: ClientReplaySealer, captured: Response, presented: Response): ClientReplaySealer {
+  return presented === captured ? sealer : new PresentedSealer(sealer, buildResponse(captured.family, captured.data()).content);
 }
 
 export function messagesToItems(messages: Message[]): WireItem[] {

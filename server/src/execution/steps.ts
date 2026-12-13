@@ -1,5 +1,5 @@
 import { DEFAULT_IDEMPOTENCY, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_ON } from "./definition";
-import { extractUpstreamMessage } from "../core/proxy/errors";
+import { extractUpstreamMessage, sanitizeUpstreamText } from "../core/proxy/errors";
 import { serializeForLog } from "../util/logPayload";
 import type { AdvanceTrigger, BackoffConfig, RetryConfig, ServiceStep, ServiceSteps, Trigger } from "./definition";
 import type { ProgressRecorder } from "../observability/progressRecorder";
@@ -317,7 +317,7 @@ export async function runSteps<T>(
         error: res.message,
         ...(res.usage ? { usage: res.usage } : {}),
         ...(upstreamError ? { upstreamError } : {}),
-        ...(res.errorBody != null ? { errorBody: serializeForLog(res.errorBody, ERROR_BODY_MAX_CHARS) } : {}),
+        ...(res.errorBody != null ? { errorBody: sanitizeUpstreamText(serializeForLog(res.errorBody, ERROR_BODY_MAX_CHARS)) } : {}),
         retry: retryCtx,
       });
       stepFailure = res;
