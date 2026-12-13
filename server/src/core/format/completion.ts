@@ -1,6 +1,6 @@
 import { chatReasoningDetails, parseChatReasoningDetails } from "./reasoningBridge";
 import type { ReasoningPart } from "../ir/content";
-import { isRedacted, type BlockBinding } from "../ir/producer";
+import type { BlockBinding } from "../ir/producer";
 import { CHAT_REASONING_FIELDS, type ChatReasoningField } from "../context/policy";
 import { ENVELOPE_MARKERS } from "../envelope/markers";
 import { isEnvelopeValue } from "../envelope/recognize";
@@ -11,6 +11,7 @@ import type { RenderTarget } from "../ir/request";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   CarrierRuns,
+  isRedactedReasoning,
   normalizeMessages,
   stripStaleReasoning,
   textOf,
@@ -760,7 +761,7 @@ export class OpenAICompletionRequest extends WireRequest {
         // readable text. This wire has no field for it, and its opaque payload
         // must not be handed to another provider, so it is dropped rather than
         // replayed as an empty reasoning string.
-        const reasoningParts = m.content.filter((p): p is ReasoningPart => p.type === "reasoning" && !p.redacted && !isRedacted(p));
+        const reasoningParts = m.content.filter((p): p is ReasoningPart => p.type === "reasoning" && !isRedactedReasoning(p));
         const toolUses = m.content.filter((p): p is ToolUsePart => p.type === "tool_use");
         const entry: Record<string, unknown> = { role: "assistant", ...(m.name ? { name: m.name } : {}) };
         entry.content = textParts.length ? textParts.map((p) => p.text).join("") : null;
@@ -864,7 +865,7 @@ export class OpenAICompletionResponse extends Response {
     assertContentFamily(this.content, this.family);
     const text = this.text();
     // Visible reasoning is text; opaque blocks travel in client replay metadata.
-    const reasoningParts = this.content.filter((p) => p.type === "reasoning" && !p.redacted && !isRedacted(p));
+    const reasoningParts = this.content.filter((p) => p.type === "reasoning" && !isRedactedReasoning(p));
     const toolUses = this.content.filter((p): p is ToolUsePart => p.type === "tool_use");
     const message: Record<string, unknown> = { role: "assistant", content: text || null };
     if (opts?.sealer) {
