@@ -1,3 +1,6 @@
+// Adapted from @deepseek-ai/dsh-llm@0.2.2-rc.5 src/assembler.ts (first-seen block
+// order, keep/drop), MIT, Copyright (c) 2026 DeepSeek. Modified for Hydrogen.
+// See THIRD_PARTY_NOTICES.md.
 import type { ProviderFailure } from "../upstream/providerError";
 import { StringDecoder } from "node:string_decoder";
 import {

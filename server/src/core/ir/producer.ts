@@ -1,3 +1,6 @@
+// Adapted from @deepseek-ai/dsh-llm@0.2.2-rc.5 src/message.ts (AssistantProviderMetadata)
+// and src/types.ts (ReplayEnvelope), MIT, Copyright (c) 2026 DeepSeek. Modified for
+// Hydrogen (replay bound per part instead of an aligned array). See THIRD_PARTY_NOTICES.md.
 import type { ContentPart, ReasoningPart } from "./content";
 import type { Family } from "./params";
 
