@@ -1,13 +1,7 @@
 import type { Family, GenerationParams, RequestOverrides } from "./params";
 import type { AnthropicVersion } from "../format/anthropicVersion";
 import { mergeParams } from "./params";
-import {
-  normalizeMessages,
-  stripStaleReasoning,
-  type Message,
-  type Tool,
-  type ToolChoice,
-} from "./content";
+import type { Message, Tool, ToolChoice } from "./content";
 import type { SendTarget, Transport } from "../upstream/transport";
 import type { RelayResult, SendResult } from "../upstream/outcome";
 import type { CarrierRef } from "../envelope/types";
@@ -147,14 +141,5 @@ export abstract class Request implements RequestData {
   withStream(stream: boolean): this {
     if (stream === this.stream) return this;
     return new (this.constructor as new (d: RequestData) => this)({ ...this.data(), stream });
-  }
-
-  /** Merge same-role messages and drop stale prior-turn reasoning.
-   * NOTE: the pipeline does NOT use this — resent reasoning is an egress-family
-   * decision made in each `render()` (Anthropic keeps it, OpenAI strips it), and
-   * applying it to a canonical Request would decide for every family at once. */
-  normalized(): this {
-    const messages = stripStaleReasoning(normalizeMessages(this.messages));
-    return new (this.constructor as new (d: RequestData) => this)({ ...this.data(), messages });
   }
 }
