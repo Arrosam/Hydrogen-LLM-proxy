@@ -73,9 +73,6 @@ interface Generation {
   complete: boolean;
 }
 
-/** One resolved entry: its rebuilt part, or null when omitted (never synthesized). */
-type Resolved = Array<ContentPart | null>;
-
 /** Pre-rewrite replay fields and ownership a client part may carry; never trusted. */
 const UNTRUSTED_PART_FIELDS = ["binding", ...LEGACY_V1.PART_FIELDS] as const;
 
@@ -113,34 +110,56 @@ function bindingOf(generation: Generation, block: BlockRecord): BlockBinding {
   };
 }
 
+/** Half-open position range: UTF-8 bytes of a string kind's concatenated
+ * public text, or the index of a discrete part among its kind. */
+type Span = readonly [number, number];
+
+/** One resolved entry: its rebuilt part (null when omitted, never synthesized)
+ * and the public range it was resolved from. */
+interface Placed { part: ContentPart | null; span: Span }
+
+/** The range each public part of one kind occupies, in the coordinates of
+ * {@link Placed.span}. */
+function partSpans(kind: BlockKind, parts: readonly ContentPart[]): Map<ContentPart, Span> {
+  const spans = new Map<ContentPart, Span>();
+  let start = 0;
+  for (const [i, part] of parts.entries()) {
+    const end = STRING_KINDS.includes(kind) ? start + Buffer.byteLength((part as { text: string }).text) : i + 1;
+    spans.set(part, [STRING_KINDS.includes(kind) ? start : i, end]);
+    start = end;
+  }
+  return spans;
+}
+
+/** Whether a part at `part` is associated with the value resolved at `entry`:
+ * a non-empty part overlaps it, an empty part (a signature-only tail) touches it. */
+function associated(part: Span, entry: Span): boolean {
+  return part[1] > part[0] ? part[0] < entry[1] && entry[0] < part[1] : entry[0] <= part[0] && part[0] <= entry[1];
+}
+
 /** Split concatenated string parts back into the attested blocks by exact UTF-8
  * byte ranges; null on any mismatch. Hidden reasoning is rebuilt from the seal;
  * missing answer text is never synthesized. */
-function resolveStrings(kind: BlockKind, parts: ContentPart[], entries: Entry[]): Resolved | null {
+function resolveStrings(kind: BlockKind, parts: ContentPart[], entries: Entry[]): Placed[] | null {
   const texts = parts.map(p => (p as { text: string }).text);
   const joined = Buffer.from(texts.join(""));
   if (joined.length === 0) {
-    return entries.map(e => kind === "reasoning"
+    return entries.map(e => ({ span: [0, 0], part: kind === "reasoning"
       ? (e.block ? { type: "reasoning", text: e.block.text ?? "" } : null)
-      : (e.descriptor.length === 0 ? { type: "text", text: "" } : null));
+      : (e.descriptor.length === 0 ? { type: "text", text: "" } : null) }));
   }
   if (joined.length !== entries.reduce((sum, e) => sum + e.descriptor.length, 0)) return null;
   const partAt = new Map<string, ContentPart>();
-  let start = 0;
-  parts.forEach((p, i) => {
-    const end = start + Buffer.byteLength(texts[i]!);
-    partAt.set(start + ":" + end, p);
-    start = end;
-  });
+  for (const [p, [start, end]] of partSpans(kind, parts)) partAt.set(start + ":" + end, p);
   let offset = 0;
-  const resolved: Resolved = [];
+  const resolved: Placed[] = [];
   for (const e of entries) {
     const end = offset + e.descriptor.length;
     const slice = joined.subarray(offset, end);
     const text = slice.toString();
     if (!Buffer.from(text).equals(slice) || (e.block && sha256(slice) !== e.block.digest)) return null;
     const reused = e.descriptor.length > 0 ? partAt.get(offset + ":" + end) : undefined;
-    resolved.push(reused ? cleanPart(reused) : { type: kind as "text" | "reasoning", text });
+    resolved.push({ part: reused ? cleanPart(reused) : { type: kind as "text" | "reasoning", text }, span: [offset, end] });
     offset = end;
   }
   return resolved;
@@ -148,14 +167,14 @@ function resolveStrings(kind: BlockKind, parts: ContentPart[], entries: Entry[])
 
 /** Pair discrete public parts with the attested blocks in order; null on any
  * mismatch. Absent public parts are omitted, never synthesized from a seal. */
-function resolveDiscrete(parts: ContentPart[], entries: Entry[]): Resolved | null {
-  if (parts.length === 0) return entries.map(() => null);
+function resolveDiscrete(parts: ContentPart[], entries: Entry[]): Placed[] | null {
+  if (parts.length === 0) return entries.map((_, i) => ({ part: null, span: [i, i + 1] }));
   if (parts.length !== entries.length) return null;
-  const resolved: Resolved = [];
+  const resolved: Placed[] = [];
   for (const [i, e] of entries.entries()) {
     const part = parts[i]!;
     if (e.block && sha256(publicValue(part)) !== e.block.digest) return null;
-    resolved.push(cleanPart(part));
+    resolved.push({ part: cleanPart(part), span: [i, i + 1] });
   }
   return resolved;
 }
@@ -310,14 +329,12 @@ class ProvenanceRestorer {
   }
 
   /** Map every attested entry to its rebuilt part, kind by kind; null when the
-   * run's public content is not exactly covered or a direct value sits on a
-   * part of another kind. */
+   * run's public content is not exactly covered, or when a direct value is not
+   * associated with the public value it authenticates: a part of another kind,
+   * or one that is not the block it was supplied beside (ARCH §6.4 step 4). A
+   * companion is addressed by its authenticated descriptor only. */
   private resolve(messages: Message[], run: Run, generations: Generation[]): Map<Entry, ContentPart | null> | null {
     const entries = generations.flatMap(g => g.entries);
-    for (const e of entries) {
-      if (!e.direct || !e.block) continue;
-      if (messages[e.direct.message]?.content[e.direct.part]?.type !== e.block.kind) return null;
-    }
     const parts = run.messages.flatMap(i => messages[i]!.content);
     if (parts.some(p => !(BLOCK_KINDS as readonly string[]).includes(p.type))) return null;
     const out = new Map<Entry, ContentPart | null>();
@@ -326,7 +343,13 @@ class ProvenanceRestorer {
       const kindEntries = entries.filter(e => e.descriptor.kind === kind);
       const resolved = STRING_KINDS.includes(kind) ? resolveStrings(kind, kindParts, kindEntries) : resolveDiscrete(kindParts, kindEntries);
       if (!resolved) return null;
-      kindEntries.forEach((e, i) => out.set(e, resolved[i] ?? null));
+      const spans = partSpans(kind, kindParts);
+      for (const [i, e] of kindEntries.entries()) {
+        const direct = e.direct && e.block ? messages[e.direct.message]?.content[e.direct.part] : undefined;
+        const span = direct && spans.get(direct);
+        if (e.direct && e.block && !(span && associated(span, resolved[i]!.span))) return null;
+        out.set(e, resolved[i]!.part);
+      }
     }
     return out;
   }
