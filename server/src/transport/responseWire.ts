@@ -1,6 +1,6 @@
 import { historyItems } from "../persistence/conversationHistory";
 import type { Family } from "../core/format/family";
-import { serializeStream } from "../core/format/registry";
+import { serializeStream, type PublicCallIds } from "../core/format/registry";
 import type { Message } from "../core/ir/content";
 import type { Response } from "../core/ir/response";
 import { fabricateStream } from "../core/ir/stream";
@@ -31,15 +31,16 @@ class PresentedBlocks extends BlockAccumulator {
   /** Earlier finalized blocks the serializer has not received yet (hidden ones). */
   private readonly earlier: BoundBlock[] = [];
 
-  constructor(private readonly captured: BlockAccumulator) {
+  constructor(private readonly captured: BlockAccumulator, private readonly calls: PublicCallIds) {
     super(() => undefined);
   }
 
-  /** Tap on the unfiltered event stream. */
+  /** Tap on the unfiltered event stream. Calls are captured by their native
+   * ids: a fabricated stream of a stamped response already shows handles. */
   async *observe(events: AsyncIterable<StreamEvent>): AsyncGenerator<StreamEvent> {
     for await (const ev of events) {
       this.earlier.push(...this.latest);
-      this.latest = this.captured.accept(ev);
+      this.latest = this.captured.accept(this.calls.nativeEvent(ev));
       yield ev;
     }
   }
@@ -70,7 +71,7 @@ export interface GenerationDelivery {
  * call handles) and, when a sealer is supplied, its sealed carriers (ARCH §6.3). */
 export function generationDelivery(base: StreamContext, generation: Generation | undefined, sealerFor?: SealerFor): GenerationDelivery {
   if (!generation) return { ctx: base, observe: events => events };
-  const blocks = new PresentedBlocks(new BlockAccumulator(generationBinder(generation.source, generation.turn)));
+  const blocks = new PresentedBlocks(new BlockAccumulator(generationBinder(generation.source, generation.turn)), generation.calls);
   const sealer = sealerFor?.(generation);
   return { ctx: { ...base, blocks, ...(sealer ? { sealer } : {}) }, observe: events => blocks.observe(events) };
 }

@@ -199,6 +199,13 @@ export class PublicCallIds {
   nativeOf(id: string): string {
     return this.natives.get(id) ?? id;
   }
+
+  /** The event with a shown call handle mapped back to its native id: what a
+   * generation's accumulator binds, even for a fabricated stream of a response
+   * that already shows handles. */
+  nativeEvent(ev: StreamEvent): StreamEvent {
+    return mapCallEvent(ev, id => this.nativeOf(id));
+  }
 }
 
 /** The event with its client call id mapped by `map`. */
@@ -217,7 +224,7 @@ class PublicCallBlocks extends BlockAccumulator {
   }
 
   override accept(ev: StreamEvent): BoundBlock[] {
-    return this.inner.accept(mapCallEvent(ev, id => this.calls.nativeOf(id))).map(block => {
+    return this.inner.accept(this.calls.nativeEvent(ev)).map(block => {
       const part = publicCall({ ...block.part, binding: block.binding });
       const { binding, ...shown } = part;
       return { part: shown as BoundBlock["part"], binding: binding! };
