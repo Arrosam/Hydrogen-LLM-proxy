@@ -5,7 +5,7 @@ import { stampedBinding, type ContentPart, type Message } from "../core/ir/conte
 import type { BlockBinding } from "../core/ir/producer";
 import type { Response } from "../core/ir/response";
 import { fabricateStream } from "../core/ir/stream";
-import type { ThinkingFormat } from "../core/ir/thinkingFormat";
+import { withThinkingFormat, type ThinkingFormat } from "../core/ir/thinkingFormat";
 import type { WireItem } from "../persistence/responseRepo";
 import { BlockAccumulator, generationBinder, type BoundBlock, type StreamContext, type StreamEvent } from "../core/ir/stream";
 import type { ClientReplaySealer } from "../core/envelope/types";
@@ -121,16 +121,23 @@ export function messagesToItems(messages: Message[], thinkingFormat?: ThinkingFo
   return historyItems(messages, thinkingFormat);
 }
 
-/** Render once for both persistence and SSE so response/item identities agree. */
-export async function responseWire(response: Response, family: Family, model: string, id: string, extra: WireItem, thinkingFormat?: ThinkingFormat,
+/**
+ * Render once for both persistence and SSE so response/item identities agree.
+ * `captured` is the canonical response: the client is shown its presentation
+ * under `thinkingFormat`, while every record is sealed from the captured
+ * content, as on the stateless buffered and live paths (ARCH §2.5, §6.3).
+ */
+export async function responseWire(captured: Response, family: Family, model: string, id: string, extra: WireItem, thinkingFormat?: ThinkingFormat,
   sealerFor?: SealerFor): Promise<{ body: WireItem; events: WireItem[] }> {
   const events: WireItem[] = [];
-  const generation = responseGeneration(response.content);
+  const presented = captured.withThinkingFormat(thinkingFormat);
+  const generation = responseGeneration(captured.content);
   // Body and events are two deliveries of the same generation: each gets its own sealer.
   const sealer = generation && sealerFor?.(generation);
-  let body: WireItem = { ...response.render(family, model, { thinkingFormat, ...(sealer ? { sealer } : {}) }), ...extra, id };
+  let body: WireItem = { ...presented.render(family, model, { thinkingFormat, ...(sealer ? { sealer: presentedSealer(sealer, captured, presented) } : {}) }), ...extra, id };
   const delivery = generationDelivery({ model, thinkingFormat }, generation, sealerFor);
-  for await (const frame of serializeStream(family, delivery.observe(fabricateStream(response.data(), Infinity)), delivery.ctx, generation?.calls)) {
+  const shown = withThinkingFormat(delivery.observe(fabricateStream(captured.data(), Infinity)), thinkingFormat);
+  for await (const frame of serializeStream(family, shown, delivery.ctx, generation?.calls)) {
     const data = frame.split("\n").filter(s => s.startsWith("data:")).map(s => s.slice(5).trimStart()).join("\n");
     if (!data || data === "[DONE]") continue;
     const event = JSON.parse(data) as WireItem;

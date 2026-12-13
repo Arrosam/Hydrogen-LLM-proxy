@@ -399,7 +399,7 @@ export class ResponsesController {
         delete extra.output; delete extra.error; delete extra.incomplete_details;
         const streamed = await live?.close();
         const wire = streamed?.body ? { body: { ...streamed.body, hydrogen: extra.hydrogen }, events: streamed.terminal }
-          : await responseWire(response, family, service.name, id, extra, serviceThinkingFormat(definition), sealerFor);
+          : await responseWire(final, family, service.name, id, extra, serviceThinkingFormat(definition), sealerFor);
         for (const event of wire.events) if (event.type === "response.completed" || event.type === "response.incomplete") event.response = wire.body;
         abort.signal.throwIfAborted();
         output = wire.body;
