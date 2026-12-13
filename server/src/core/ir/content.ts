@@ -306,6 +306,31 @@ export function normalizeMessages(messages: Message[]): Message[] {
   return out;
 }
 
+/**
+ * {@link normalizeMessages} for a history whose generation boundaries must
+ * survive (ARCH §2.6): boundaries between different generations, even of
+ * identical producers, and between a generation and unauthenticated input are
+ * never merged across. Adjacent messages merge only within one generation or
+ * when neither carries a bound part.
+ */
+export function normalizeHistory(messages: Message[]): Message[] {
+  const segments: Message[][] = [];
+  for (const m of messages) {
+    const segment = segments[segments.length - 1];
+    const previous = segment?.[segment.length - 1];
+    if (segment && previous && (previous.role !== m.role || oneGeneration(previous, m))) segment.push(m);
+    else segments.push([m]);
+  }
+  return segments.flatMap(normalizeMessages);
+}
+
+/** Both messages' bound parts name the same single generation, or neither has one. */
+function oneGeneration(a: Message, b: Message): boolean {
+  const turns = generationTurns(a);
+  const other = generationTurns(b);
+  return turns.size === other.size && turns.size <= 1 && [...turns].every(turn => other.has(turn));
+}
+
 /** Generation turns the bound parts of a message belong to. */
 function generationTurns(message: Message): Set<string> {
   const turns = new Set<string>();

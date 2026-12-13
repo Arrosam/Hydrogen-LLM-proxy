@@ -244,3 +244,28 @@ describe("M-3: reasoning of a disabled thinking level is discarded before the re
     for (const text of [buffered.text, streamed.text]) for (const value of [V.THOUGHT, V.SIG, V.REDACTED]) expect(text).not.toContain(value);
   });
 });
+describe("M-4: normalization preserves boundaries between authenticated generations (ARCH 2.6)", () => {
+  it("keeps two independent adjacent Chat generations as two assistant messages", async () => {
+    state.mode = "chat";
+    const answer = async (text: string): Promise<Json> => {
+      state.chatAnswer = text;
+      const res = await call("POST", "/v1/chat/completions", { model: "svc-chat", messages: [{ role: "user", content: "x" }] });
+      state.chatAnswer = V.ANSWER;
+      return JSON.parse(res.text).choices[0].message as Json;
+    };
+    const first = await answer(V.ANSWER), second = await answer(V.SECOND_ANSWER);
+    const parsed = ingest("openai_completion", { model: "svc-chat", messages: [{ role: "user", content: "x" }, first, second, { role: "user", content: "y" }] });
+    expect(parsed.restore).toMatchObject({ rejected: 0, generations: 2, restoredBlocks: 4, degradedRuns: 0 });
+    const assistants = parsed.request.messages.filter(m => m.role === "assistant");
+    expect(assistants).toHaveLength(2);
+    const turns = assistants.map(m => [...new Set(m.content.map(p => p.binding?.turn))]);
+    expect(turns.every(t => t.length === 1 && t[0])).toBe(true);
+    expect(turns[0]![0]).not.toBe(turns[1]![0]);
+    expect(assistants.every(m => m.source)).toBe(true);
+  });
+
+  it("still merges adjacent unbound messages of one role", async () => {
+    const parsed = ingest("openai_completion", { model: "svc-chat", messages: [{ role: "user", content: "x" }, { role: "assistant", content: "a" }, { role: "assistant", content: "b" }, { role: "user", content: "y" }] });
+    expect(parsed.request.messages.filter(m => m.role === "assistant")).toHaveLength(1);
+  });
+});
