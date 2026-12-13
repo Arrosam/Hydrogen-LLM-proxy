@@ -104,6 +104,7 @@ Stored history (conversation items, Responses snapshots) keeps the full generati
 | H3 | Responses and Conversations HTTP API > conversation mode retains Anthropic signatures and redacted blocks for the next turn | `server/test/responsesController.test.ts` | the fake executor returned pre-rewrite parts (`origin`, `signature`, `redacted`), which carry no v2 proof and are now normalized to text on write. | the fake executor returns the generation as execution stamps it (bindings with `anthropic_signature`/`anthropic_redacted` and a call binding); the next turn's request contains both bound parts exactly; the client answers with the public call handle the response gave it (`hyc_` + 24 hex, asserted) instead of the upstream id `call1`. | 2.2, 2.3, 5.3, 6.5, 9.1 |
 | H4-H5 | ... hides presentation but preserves original for stored continuation (stream=false/true) | same | as H3 | as H3. The fake stream value now also carries `generation` like real execution (`responseGeneration`), without which the relay cannot bind its output. | 4.1 step 4, 9.1 |
 | H6 | ... store:false still permits hidden thinking when a durable conversation retains history | same | as H3 | as H3 | 9.1 |
+| H7 | State Transition UC3-UC9: full public transport fidelity > keeps positioned system plus signed history through routing without edits | `server/test/anthropicGaIntegration.test.ts` | the client-echoed signed turn (raw signatures, redacted block) reached the Anthropic upstream byte-identical. | Raw client signatures have unknown origin and are never forwarded: the upstream assistant turn is the readable thinking carried unsigned and moved first (foreign, carry on a non-preset host), followed by the visible blocks in their original order; signed-empty and redacted blocks disappear; none of the three raw values is in the upstream body (new assertion). System, thinking and tools assertions unchanged. | 0.2, 4.2 steps 5 and 7, 4.3, 9.3 |
 
 The C12 baseline listed 4 `responsesController` failures; the case "rejects ephemeral lossy replay-bearing output" still passes with pre-rewrite parts and was not changed.
 
@@ -200,7 +201,7 @@ Not in this session's scope and still `it.todo` (50): `replayMigration.test.ts` 
 
 ### Summary counts of this section
 
-- Existing expectations updated: 87 server (S 14, C 16 of 18 rows, H 6, X 5, T0 46 updated + golden) and 6 web (W) — see rows; plus 2 expectations rewritten to the ARCH-correct form that now FAIL (C17, C18).
+- Baseline failures at `5ad5065`: 94 server + 6 web. Resolution: 89 server expectations updated because ARCH requires the new behaviour (S 14, C 16, H 7, X 5, T0 47) and 6 web (W 6); 2 rewritten to the ARCH-correct expectation and left FAILING on product defects (C17 -> D-2, C18 -> D-1); 3 were T8 placeholders, now real bodies (E4, E5, E7).
 - New assertions or cases added inside updated tests: T0-ap (new case), H1/H2/C9-C11/X2 extra assertions.
 - Test fixtures fixed: 3 (E1-E3); harness additions: `fixtures/generation.ts`, `fixtures/clientReplay/system.ts`, T0 `degraded` body, T0 drop-policy provider, `golden-rewrite.json`.
 - Placeholders written: 4 T8 (3 C9 + 1 C7/C12), 7 C9 (T3 1, T4 4, T7 2), 12 C10 (T6 11, T4 1).
