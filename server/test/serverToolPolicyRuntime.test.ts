@@ -13,6 +13,7 @@ import { MicroAgent } from "../src/execution/microAgent";
 import { HostedToolService } from "../src/execution/hostedToolService";
 import { HostedToolOptionsSchema, parseService, type AgentDef, type ServerToolPolicy, type ServiceSteps } from "../src/execution/definition";
 import { runHostedTools } from "../src/execution/hostedToolLoop";
+import { TURNS } from "../src/core/context/turns";
 import { HttpToolSchema, type HttpTool } from "../src/execution/toolHttp";
 import { collectServerToolCalls, markLocalToolCall, prepareServerTools, retainServerToolReceipts, serverToolParts, serverToolResponseContent, ServerToolPreflightError, type HostedToolReceipt } from "../src/execution/serverTools";
 
@@ -79,7 +80,10 @@ function nestedReceiptGraph(opts: { siblingReusesId?: boolean; output?: string; 
   const callId = "shared_provider_id", nameA = opts.sameName ? emitted : "provider_server_side_lookup_A", nameB = opts.sameName ? emitted : "provider_server_side_lookup_B";
   const f = fixture({ answer: (body, provider) => {
     const input = (body.input ?? []) as Array<Record<string, unknown>>;
-    const completed = input.some(item => item.type === "function_call_output" && item.call_id === callId);
+    const completed = input.some(item => item.type === "function_call_output" && item.call_id === callId && item.output !== TURNS.orphanResultText);
+    // Since C9 projection answers an orphaned call with the synthetic result
+    // before the next user turn (ARCH 4.2 step 7): B's call is still pending
+    // when only that synthetic result follows it.
     const pendingB = input.some(item => item.type === "function_call" && item.call_id === callId && item.name === nameB);
     if (provider === "B" && !completed) return [{ type: "tool_use", id: callId, name: nameB, input: { q: "B" } }];
     if (provider === "A" && opts.siblingReusesId && pendingB && !completed) return [{ type: "tool_use", id: callId, name: nameA, input: { q: "A" } }];

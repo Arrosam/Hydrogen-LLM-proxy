@@ -561,12 +561,15 @@ describe("saved session feature configuration", () => {
     expect(body.output.filter((item: { type: string }) => item.type === "web_search_call")).toHaveLength(1);
     const calls = body.output.filter((item: { type: string }) => item.type === "function_call");
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ call_id: "client_call", name: "web_search", arguments: JSON.stringify({ query: "client-owned query" }) });
+    // The client sees a short public call handle, never the upstream call id
+    // (ARCH 5.3, 6.5); the upstream gets its own id back (asserted below).
+    expect(calls[0]).toMatchObject({ call_id: expect.stringMatching(/^hyc_[0-9a-f]{24}$/), name: "web_search", arguments: JSON.stringify({ query: "client-owned query" }) });
+    expect(first.payload).not.toContain("client_call");
     expect(adapterCalls).toHaveLength(1);
     if (stream) {
       const events = first.payload.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
       expect(events.filter(event => event.type === "response.completed")).toHaveLength(1);
-      expect(events.filter(event => event.type === "response.output_item.added" && event.item.type === "function_call").map(event => event.item.call_id)).toEqual(["client_call"]);
+      expect(events.filter(event => event.type === "response.output_item.added" && event.item.type === "function_call").map(event => event.item.call_id)).toEqual([calls[0].call_id]);
     }
     const continued = await create({ previous_response_id: body.id, tools: declared,
       input: [{ type: "function_call_output", call_id: calls[0].call_id, output: "client result" }] });

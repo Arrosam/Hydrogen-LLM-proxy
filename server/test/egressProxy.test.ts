@@ -215,10 +215,14 @@ describe("ST: every provider-addressed request carries the proxy", () => {
     expect(src).not.toMatch(/\bproxy\b/);
   });
 
-  it("both SendTarget literals in modelService carry the proxy", () => {
+  // Since C9 one projected-attempt target is built per attempt for BOTH the
+  // buffered and the streamed path (ARCH 4.1 step 3): one literal, two callers.
+  it("the one attempt SendTarget in modelService carries the proxy, and both paths use it", () => {
     const src = code(fs.readFileSync(path.join(SRC, "execution/modelService.ts"), "utf8"));
-    expect((src.match(/const target: SendTarget = \{/g) ?? []).length).toBe(2);
-    expect((src.match(/proxy: t\.upstream\.proxy/g) ?? []).length).toBe(2);
+    expect((src.match(/proxy: t\.upstream\.proxy/g) ?? []).length).toBe(1);
+    expect((src.match(/\btarget: \{[^}]*proxy: t\.upstream\.proxy/g) ?? []).length).toBe(1);
+    expect((src.match(/this\.projectAttempt\(/g) ?? []).length).toBe(2);
+    expect((src.match(/const target: SendTarget = \{/g) ?? []).length).toBe(0);
   });
 
   /**
