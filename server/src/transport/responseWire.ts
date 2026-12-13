@@ -116,8 +116,9 @@ export function presentedSealer(sealer: ClientReplaySealer, captured: Response, 
   return presented === captured ? sealer : new PresentedSealer(sealer, buildResponse(captured.family, captured.data()).content);
 }
 
-export function messagesToItems(messages: Message[]): WireItem[] {
-  return historyItems(messages);
+/** Public conversation/input items of `messages` as presented under `thinkingFormat`. */
+export function messagesToItems(messages: Message[], thinkingFormat?: ThinkingFormat): WireItem[] {
+  return historyItems(messages, thinkingFormat);
 }
 
 /** Render once for both persistence and SSE so response/item identities agree. */
