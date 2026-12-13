@@ -5,6 +5,41 @@ import type { RequestLogRepo } from "../persistence/requestLogRepo";
 import type { StatsCache } from "../persistence/statsCache";
 import { redactHeaders } from "./redactor";
 
+/**
+ * Google client credentials the shared header redactor does not know (ARCH §8.2):
+ * the `x-goog-api-key` header and the `?key=` query parameter. Neither value
+ * ever reaches a request-log row.
+ */
+export const GOOGLE_LOG_REDACTION = Object.freeze({
+  HEADERS: Object.freeze(["x-goog-api-key"]),
+  QUERY_PARAMS: Object.freeze(["key"]),
+  VALUE: "[redacted]",
+  PAIR_SEPARATOR: "&",
+  VALUE_SEPARATOR: "=",
+});
+
+/** Request headers for the log: shared credential redaction plus Google's header. */
+function logHeaders(headers: Record<string, unknown>): Record<string, string> {
+  const out = redactHeaders(headers);
+  for (const name of GOOGLE_LOG_REDACTION.HEADERS) if (name in out) out[name] = GOOGLE_LOG_REDACTION.VALUE;
+  return out;
+}
+
+function decodedName(name: string): string {
+  try { return decodeURIComponent(name.replace(/\+/g, " ")); } catch { return name; }
+}
+
+/** The raw query string with every credential parameter's value replaced; the
+ * rest is kept byte for byte. Null when there is no query. */
+export function redactQuery(query: string): string | null {
+  if (!query) return null;
+  const r = GOOGLE_LOG_REDACTION;
+  return query.split(r.PAIR_SEPARATOR).map((pair) => {
+    const name = pair.split(r.VALUE_SEPARATOR, 1)[0]!;
+    return r.QUERY_PARAMS.includes(decodedName(name).toLowerCase()) ? name + r.VALUE_SEPARATOR + r.VALUE : pair;
+  }).join(r.PAIR_SEPARATOR);
+}
+
 /** The client's HTTP request, captured verbatim (headers redacted) for the log. */
 export interface HttpRequestInfo {
   method: string;
@@ -113,8 +148,8 @@ export class RequestLogger {
       httpStatus: p.httpStatus,
       requestMethod: p.http.method,
       requestPath: p.http.path,
-      requestQuery: p.http.query || null,
-      requestHeaders: redactHeaders(p.http.headers),
+      requestQuery: redactQuery(p.http.query),
+      requestHeaders: logHeaders(p.http.headers),
       requestBody: p.http.bodyPayload,
       upstreamRequestBody: p.upstreamPayload ?? null,
       responseHeaders: p.responseHeaders ? redactHeaders(p.responseHeaders) : null,
