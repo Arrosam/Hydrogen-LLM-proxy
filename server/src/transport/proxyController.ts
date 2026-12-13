@@ -3,7 +3,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { Family } from "../core/format/family";
-import { parseRequest, serializeStream } from "../core/format/registry";
+import { parseClientRequest, serializeStream } from "../core/format/registry";
+import { ReplayCapacityError } from "../core/envelope/records";
+import { createReplayEnvelope, type RestoreReport } from "../core/envelope/restore";
+import type { ClientReplaySealer, EnvelopeBinding } from "../core/envelope/types";
+import { ReplayKeyring } from "../security/replayKeys";
+import { EXECUTION_REPLAY, generationOf, responseGeneration, type Generation } from "../execution/modelService";
+import type { Response } from "../core/ir/response";
 import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import { FormatConversionError } from "../core/format/errors";
 import { buildErrorBody, buildErrorFrame, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
@@ -30,7 +36,34 @@ import type { ModelServiceRow, Token } from "../db/schema";
 import { bestEffortLogger, type HttpRequestInfo } from "../observability/requestLogger";
 import { ProgressRecorder } from "../observability/progressRecorder";
 import { JsonKeepalive } from "./jsonKeepalive";
-import type { ProxyDeps } from "./deps";
+import { generationStreamContext } from "./responseWire";
+import type { ProxyDeps, ProxyReplay } from "./deps";
+
+/** Replay vocabulary of the client proxy (ARCH §6.5, §7). */
+export const PROXY_REPLAY = Object.freeze({
+  RESTORE_NODE: "envelope.restore",
+  REJECTED_NODE: "envelope.rejected",
+  /** A generation whose replay cannot fit the carrier budgets is a server-side
+   * delivery failure; the body says nothing about its content (ARCH §6.5). */
+  CAPACITY_STATUS: 500,
+});
+
+/** Key material and envelope of one deployment secret; none without a key
+ * (test harnesses that boot without one get no restore and no sealing). */
+export function proxyReplay(masterKey: Buffer | undefined): ProxyReplay | undefined {
+  if (!masterKey) return undefined;
+  const keyring = new ReplayKeyring(masterKey);
+  return { keyring, envelope: createReplayEnvelope(keyring) };
+}
+
+/** A chat request handler for one client protocol. */
+export type ChatHandler = (req: FastifyRequest, reply: FastifyReply, ingress: Family) => Promise<unknown>;
+
+/** Further client protocol routes served by the same chat pipeline (the
+ * Google ingress, card C11): registered by {@link ProxyController.register}. */
+export interface IngressRoutes {
+  register(app: FastifyInstance, handle: ChatHandler): void;
+}
 
 /** Preserve the defined codes of typed local tool preflight failures. All
  * other failures keep the existing ingress envelope and privacy boundary. */
@@ -58,6 +91,8 @@ interface RequestCtx {
   ingress: Family;
   /** How this service presents thinking to its client (ir/thinkingFormat.ts). */
   thinkingFormat: ThinkingFormat;
+  /** The authenticated client binding sealed values are scoped to; null = no sealing. */
+  binding: EnvelopeBinding | null;
 }
 
 /**
@@ -229,7 +264,7 @@ export class ProxyController {
   constructor(private readonly deps: ProxyDeps, private readonly stateful?: {
     accepts(body: unknown, family: Family): boolean;
     create(req: FastifyRequest, reply: FastifyReply, family: Family): Promise<unknown>;
-  }) { this.deps = { ...deps, logger: bestEffortLogger(deps.logger) }; }
+  }, private readonly ingressRoutes: readonly IngressRoutes[] = []) { this.deps = { ...deps, logger: bestEffortLogger(deps.logger) }; }
 
   register(app: FastifyInstance): void {
     const { tokens } = this.deps;
@@ -252,6 +287,31 @@ export class ProxyController {
       },
       (req) => this.handleListModels(req),
     );
+    for (const routes of this.ingressRoutes) routes.register(app, (req, reply, ingress) => this.handleChat(req, reply, ingress));
+  }
+
+  /** The generation-scoped writer of sealed carriers (ARCH §6.7); none without a binding. */
+  private sealerFor(ctx: RequestCtx, generation: Generation | undefined): ClientReplaySealer | undefined {
+    // An unkeyed producer can never own replay (ARCH §3): nothing to seal.
+    const keyed = generation && generation.source.provider !== EXECUTION_REPLAY.UNKEYED_PROVIDER;
+    return ctx.binding && keyed ? this.deps.replay?.envelope.createSealer(ctx.binding, generation.source, generation.turn) : undefined;
+  }
+
+  /** The client body of a buffered response, sealed for the client binding.
+   * A replay that cannot fit the carrier budgets yields a content-free error. */
+  private renderClientBody(ctx: RequestCtx, response: Response): { body: Record<string, unknown> } | { error: string; status: number } {
+    const sealer = this.sealerFor(ctx, responseGeneration(response.content));
+    try { return { body: response.render(ctx.ingress, ctx.serviceName, { thinkingFormat: ctx.thinkingFormat, ...(sealer ? { sealer } : {}) }) }; }
+    catch (error) {
+      if (!(error instanceof ReplayCapacityError)) throw error;
+      return { error: ReplayCapacityError.MESSAGE, status: PROXY_REPLAY.CAPACITY_STATUS };
+    }
+  }
+
+  /** Content-free restore counters for the progress feed (ARCH §7). */
+  private recordRestore(prog: ProgressRecorder, report: RestoreReport | undefined): void {
+    if (!report?.carriers) return;
+    prog.record("init", report.rejected ? PROXY_REPLAY.REJECTED_NODE : PROXY_REPLAY.RESTORE_NODE, "client replay values checked", { ...report });
   }
 
   private replyError(reply: FastifyReply, family: Family, status: number, message: string): FastifyReply {
@@ -275,10 +335,13 @@ export class ProxyController {
     let body: Record<string, unknown> | null = (req.body ?? {}) as Record<string, unknown>;
     const http = httpInfo(req, (v) => this.deps.logger.capture(v));
 
-    let request;
+    const replay = this.deps.replay;
+    const binding = replay ? replay.keyring.clientBinding(token.id, token.keyHash) : null;
+    let request, restore;
     try {
       validateServerToolInput(body, ingress);
-      request = parseRequest(ingress, body, ingressAnthropicVersion(ingress, req.headers["anthropic-version"]));
+      ({ request, restore } = parseClientRequest(ingress, body, ingressAnthropicVersion(ingress, req.headers["anthropic-version"]),
+        replay ? { envelope: replay.envelope, binding } : undefined));
     } catch (error) {
       // Conversion validators emit field-level, content-free descriptions. Do
       // not reflect arbitrary parser exceptions or raw client/provider payloads.
@@ -356,13 +419,15 @@ export class ProxyController {
       return this.replyError(reply, ingress, 500, `Model '${serviceName}' has an invalid definition.`);
     }
 
-    const ctx: RequestCtx = { traceId, token, service, serviceName, http, started, ingress, thinkingFormat };
+    const ctx: RequestCtx = { traceId, token, service, serviceName, http, started, ingress, thinkingFormat, binding };
     // Register the request for real-time progress monitoring.
     this.deps.activeRequests.start({ traceId, tokenId: token.id, serviceId: service.id, serviceName, ingress, streaming: request.stream });
     try {
       const prog = new ProgressRecorder(this.deps.activeRequests, traceId);
       prog.record("init", "request.received", `request received: ${ingress} -> ${serviceName}`, { streaming: request.stream });
       prog.record("init", "request.parsed", "request body parsed and service resolved");
+      this.recordRestore(prog, restore);
+      const replayKeys = replay?.keyring;
 
       // A client that abandons the connection aborts the upstream work: nobody
       // will receive the answer, so every further retry only burns quota — and
@@ -380,7 +445,7 @@ export class ProxyController {
           this.deps.streamCommitGraceMs ?? 2_500,
           this.deps.streamPingIntervalMs ?? 10_000,
         );
-        const outcome = await executor.stream(request, undefined, { progress: prog, signal: clientGone.signal }).finally(() => keepalive.stop());
+        const outcome = await executor.stream(request, undefined, { progress: prog, signal: clientGone.signal, replayKeys }).finally(() => keepalive.stop());
         keepalive.stop();
         if (!outcome.result.ok) {
           if (clientGone.signal.aborted) return this.replyClientGone(reply, ctx, true, { ...outcome, usage: outcome.result.usage });
@@ -402,7 +467,7 @@ export class ProxyController {
         this.deps.jsonCommitGraceMs ?? 30_000,
         this.deps.streamPingIntervalMs ?? 10_000,
       );
-      const outcome = await executor.invoke(request, undefined, { progress: prog, signal: clientGone.signal }).finally(() => jsonKeepalive.stop());
+      const outcome = await executor.invoke(request, undefined, { progress: prog, signal: clientGone.signal, replayKeys }).finally(() => jsonKeepalive.stop());
       jsonKeepalive.stop();
       if (!outcome.result.ok) {
         if (clientGone.signal.aborted) return this.replyClientGone(reply, ctx, false, outcome);
@@ -428,11 +493,12 @@ export class ProxyController {
       // than silently falling back to original and leaking hidden thinking.
       const replayError = thinkingReplayError(value.response.content, thinkingFormat, value.family);
       const shapedResponse = replayError ? value.response : value.response.withThinkingFormat(thinkingFormat);
-      const responseError = replayError ?? missingAnswerFor(request, value.response) ??
+      const answerError = replayError ?? missingAnswerFor(request, value.response) ??
         missingAnswerFor(request, shapedResponse);
-      const responseStatus = replayError ? 400 : responseError ? 502 : 200;
-      const clientBody = responseError ? buildErrorBody(ingress, responseStatus, responseError)
-        : shapedResponse.render(ingress, serviceName, { thinkingFormat });
+      const rendered = answerError ? undefined : this.renderClientBody(ctx, shapedResponse);
+      const responseError = answerError ?? (rendered && "error" in rendered ? rendered.error : undefined);
+      const responseStatus = replayError ? 400 : rendered && "status" in rendered ? rendered.status : responseError ? 502 : 200;
+      const clientBody = rendered && "body" in rendered ? rendered.body : buildErrorBody(ingress, responseStatus, responseError!);
       // Deliver first, then log what actually happened: writing the 200 row
       // before send() is how a response nobody received was recorded as success.
       const socket = reply.raw.socket;
@@ -610,10 +676,8 @@ export class ProxyController {
     // received rather than a canonical form it never saw. Replay validation must
     // precede any filter that could erase the evidence needed to reject safely.
     const shaped = withThinkingFormat(events, ctx.thinkingFormat);
-    const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), {
-      model: ctx.serviceName,
-      thinkingFormat: ctx.thinkingFormat,
-    });
+    const generation = generationOf(value);
+    const outGen = serializeStream(ctx.ingress, tapStream(requireAnswer(shaped), acc), generationStreamContext({ model: ctx.serviceName, thinkingFormat: ctx.thinkingFormat }, generation, g => this.sealerFor(ctx, g)), generation?.calls);
 
     // Capture the upstream body now and drop it. The log row for a stream is
     // written when the last chunk has been relayed, which can be minutes later;
@@ -638,6 +702,7 @@ export class ProxyController {
       let streamError: string | null = null;
       let protocolError = false;
       let replayError = false;
+      let capacityError = false;
       let clientDisconnected = false;
       try {
         for await (const chunk of outGen) {
@@ -672,6 +737,8 @@ export class ProxyController {
         streamError = e instanceof Error ? e.message : String(e);
         protocolError = e instanceof UpstreamStreamError;
         replayError = e instanceof ThinkingReplayError;
+        // No end record was issued: the generation is not committed (ARCH §6.3, §6.5).
+        capacityError = e instanceof ReplayCapacityError;
       } finally {
         // Capture the socket now: Node detaches it from the response on finish,
         // and the delivery watch below needs it after that point.
@@ -685,11 +752,11 @@ export class ProxyController {
           // HTTP message it would read as complete. Abort instead: an unfinished
           // chunked body is an error in every HTTP client.
           const answerIsShort = streamError !== null || acc.incomplete;
-          const failureCode = replayError ? 400 : acc.failure?.status ?? 502;
+          const failureCode = replayError ? 400 : capacityError ? PROXY_REPLAY.CAPACITY_STATUS : acc.failure?.status ?? 502;
           try {
             if (!committed && answerIsShort) {
               reply.code(failureCode).send(buildErrorBody(ctx.ingress, failureCode, acc.error ?? streamError ?? "upstream stream ended before completion (truncated)"));
-            } else if (acc.error || protocolError || replayError) {
+            } else if (acc.error || protocolError || replayError || capacityError) {
               raw.write(buildErrorFrame(ctx.ingress, failureCode, acc.error ?? streamError!));
               raw.end();
             } else if (answerIsShort) raw.destroy();
@@ -708,7 +775,7 @@ export class ProxyController {
         let error = streamError;
         let status = 200;
         if (streamError) {
-          status = replayError ? 400 : protocolError ? 502 : 499;
+          status = replayError ? 400 : capacityError ? PROXY_REPLAY.CAPACITY_STATUS : protocolError ? 502 : 499;
           if (replayError) {
             responseBody.incomplete = true;
             responseBody.error = streamError;
