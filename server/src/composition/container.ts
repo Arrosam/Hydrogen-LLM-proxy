@@ -36,6 +36,10 @@ import { ProxyRepo } from "../persistence/proxyRepo";
 import { EgressProxyPool } from "../core/upstream/egress/pool";
 import { startupStage, startupStageAsync, type StartupReporter } from "../util/startup";
 import { ResponsePruner } from "../persistence/responsePruner";
+import { applyReplayPresets } from "../persistence/migrations/replayPresets";
+import { consoleMigrationLog, migrateReplayV2, type MigrationLog } from "../persistence/migrations/replayV2";
+import { proxyReplay } from "../transport/proxyController";
+import type { ProxyReplay } from "../transport/deps";
 import path from "node:path";
 
 /**
@@ -69,6 +73,9 @@ export interface Container {
   pruner: LogPruner;
   imageCache: ImageCacheRepo;
   catalog: Catalog;
+  /** The one replay keyring of this process (ARCH §3, §6) and its envelope:
+   * catalog producer keys, client restore and sealing all use it. */
+  replay?: ProxyReplay;
   ssrf: SsrfGuard;
   transport: UpstreamClient;
   /** For URLs that arrive in a request rather than from an admin-saved row. */
@@ -83,13 +90,18 @@ export interface Container {
 }
 
 /** Load config, open + migrate the DB, verify the master key, seed the admin, wire everything. */
-export async function boot(options: { deferredStats?: boolean; reportStartup?: StartupReporter } = {}): Promise<Container> {
+export async function boot(options: { deferredStats?: boolean; reportStartup?: StartupReporter; log?: MigrationLog } = {}): Promise<Container> {
   const report = options.reportStartup;
   const config = loadConfig();
   setConfig(config); // kept for auth/session (getConfig).
 
   const { db, sqlite } = openDatabase(config.dataDir, report);
   startupStage(report, "db.master_key", () => verifyOrInitMasterKey(db, config.masterKey));
+  // One-time data migrations (ARCH §9.1, §9.2): after the drizzle migrations,
+  // before anything is served. Each is guarded by its own settings marker.
+  const log = options.log ?? consoleMigrationLog;
+  startupStage(report, "db.replay_v2", () => migrateReplayV2(sqlite, config.dataDir, log));
+  startupStage(report, "db.replay_presets", () => applyReplayPresets(db, log));
 
   const seed = await startupStageAsync(report, "db.admin", () => seedAdminIfEmpty(db, config.admin));
   if (seed.created) printInitialAdmin(seed);
@@ -129,7 +141,8 @@ export async function boot(options: { deferredStats?: boolean; reportStartup?: S
   const pruner = new LogPruner(db);
   const imageCache = new ImageCacheRepo(db);
 
-  const catalog = new Catalog(models, providers, mappings);
+  const replay = proxyReplay(config.masterKey);
+  const catalog = new Catalog(models, providers, mappings, replay?.keyring);
   const ssrf = new SsrfGuard({ allowPrivate: () => settings.allowPrivate(), allowlist: () => settings.allowlist() });
   const egressPool = new EgressProxyPool();
   const transport = new UpstreamClient(ssrf, egressPool);
@@ -156,7 +169,7 @@ export async function boot(options: { deferredStats?: boolean; reportStartup?: S
   return {
     config, sqlite, db,
     providers, proxies, egressPool, providerModels, models, mappings, services, hostedTools, responses, responsePruner, tokens, users, logs, settings, stats, statsCache, pruner, imageCache,
-    catalog, ssrf, transport, clientUrlTransport, validator, factory, requestLogger, usageMeter, activeRequests, updates, requestGate,
+    catalog, replay, ssrf, transport, clientUrlTransport, validator, factory, requestLogger, usageMeter, activeRequests, updates, requestGate,
   };
 }
 
