@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Family } from "../ir/params";
 import { ENVELOPE_MARKERS as M } from "../envelope/markers";
+import { isEnvelopeValue, isReservedId } from "../envelope/recognize";
 
 /**
  * Forward compatibility (2.3.2, ARCH §11.4): remove the protocol-mode rewrite's
@@ -28,28 +29,11 @@ const WIRE = {
     encrypted: "encrypted_content", id: "id" },
 } as const;
 
-const BASE64_PREFIX = /^[A-Za-z0-9+/]+={0,2}$/;
-/** Encoded characters inspected: the padded base64 quantum covering the magic. */
-const MAGIC_CHARS = Math.ceil(M.MAGIC.length / 3) * 4;
-/** Fewest characters that still decode every magic byte (an unpadded or truncated tail). */
-const MAGIC_MIN_CHARS = Math.ceil((M.MAGIC.length * 4) / 3);
-const HASH = { algorithm: "sha256", encoding: "hex", magicEncoding: "latin1" } as const;
+const HASH = { algorithm: "sha256", encoding: "hex" } as const;
 
-/** Standard base64 whose decoded bytes start with the magic. Only the bounded
- * prefix is inspected, so truncated, oversize or corrupted tails still match. */
-export function isEnvelopeValue(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const head = value.slice(0, MAGIC_CHARS);
-  if (head.length < MAGIC_MIN_CHARS || !BASE64_PREFIX.test(head)) return false;
-  return Buffer.from(head, "base64").subarray(0, M.MAGIC.length).toString(HASH.magicEncoding) === M.MAGIC;
-}
-
-/** A reserved `hy2_` id, optionally after one Responses item-id prefix. */
-export function isReservedId(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const wrapper = M.ID_WRAPPER_PREFIXES.find(prefix => value.startsWith(prefix + M.ID_PREFIX));
-  return value.startsWith(M.ID_PREFIX, wrapper?.length ?? 0);
-}
+/** The recognizer lives in core/envelope (one implementation); re-exported for
+ * existing importers of this module. */
+export { isEnvelopeValue, isReservedId };
 
 /** Deterministic short tool id for a reserved one; the same input always maps to
  * the same output, so a call and every result referencing it stay paired. */
