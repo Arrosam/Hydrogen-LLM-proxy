@@ -340,7 +340,9 @@ function sameSource(a: AssistantSource, b: AssistantSource): boolean {
  *  - Anthropic egress keeps everything (never calls this): the Anthropic wire
  *    format *requires* thinking back -- DeepSeek's Anthropic-compatible
  *    endpoint rejects a thinking-mode request whose history has none.
- *  - OpenAI-family egress calls this with the default `keepToolTurns` true: an
+ *  - Chat egress never calls this (ARCH §4.2 step 7: projection decides).
+ *  - Responses egress without a resolved replay policy calls this with the
+ *    default `keepToolTurns` true: an
  *    assistant turn that called tools keeps its reasoning, because DeepSeek's
  *    thinking mode (on by default since v4) returns 400 ("reasoning_content
  *    ... must be passed back to the API") when a tool-calling assistant

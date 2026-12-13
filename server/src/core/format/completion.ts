@@ -13,7 +13,6 @@ import {
   CarrierRuns,
   isRedactedReasoning,
   normalizeMessages,
-  stripStaleReasoning,
   textOf,
   toolArgumentsText,
   type ContentPart,
@@ -750,10 +749,11 @@ export class OpenAICompletionRequest extends WireRequest {
     const messages: Record<string, unknown>[] = [];
     if (this.system) messages.push({ role: "system", content: this.system });
 
-    // Prior turns' reasoning is dropped on the way out: DeepSeek's
-    // OpenAI-compatible endpoint rejects reasoning_content sent back to it, and
-    // the rest of the family ignores it.
-    for (const m of stripStaleReasoning(this.messages)) {
+    // Every turn's reasoning is rendered: projection (ARCH §4.2 steps 5 and 7)
+    // already decided which reasoning reaches this target. The old stale-turn
+    // filter is deliberately not applied -- it would erase owned thinking and
+    // carried foreign thinking of tool-less turns, overriding D1 (§5.2, §4.3).
+    for (const m of this.messages) {
       if (m.role === "system") { messages.push({ role: "system", content: textOf(m.content) }); continue; }
       if (m.role === "assistant") {
         const textParts = m.content.filter((p): p is TextPart => p.type === "text");
