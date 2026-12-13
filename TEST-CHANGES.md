@@ -213,3 +213,11 @@ Not in this session's scope and still `it.todo` (50): `replayMigration.test.ts` 
 | # | Test | File | Before | After | ARCH |
 |---|---|---|---|---|---|
 | F1-F2 | T1 golden fixtures per protocol > openai_responses > reasoning-encrypted-only / reasoning-summary-encrypted: the echoed response opens to the exact native blocks for the same producer | `server/test/protocolGolden.test.ts` | the upstream VIEW of the replayed items (which adds derived `text`, `call_id`, `arguments`) was compared with `toEqual` to a golden that records only the replay fields (`id`, `summary`, `encrypted_content`; message `id`), so it could never pass even with a correct product. | for `openai_responses` only (the one protocol whose goldens are partial), each replayed item is projected onto exactly the golden item's fields, and those fields and the item count must match exactly; the other protocols keep full `toEqual`. Verified to pass on a local preview merge of `fix/defects-d` (`b46bfb8`) into this branch; on `5ad5065` they still fail on D-3. | 5.3, 6.2 row 3 |
+
+### Follow-up after D-1..D-10 merged (`feat/dsh-mode-rewrite` at `9ae5ab9`, merged into this branch as `e84a222`)
+
+| # | Change | File | Reason | ARCH |
+|---|---|---|---|---|
+| F3 | The library-level replay harness ingests like `parseClientRequest` since the D-3 rework: it parses with `ParseOptions.raw`, restores the carriers on the RAW wire messages (each `CarrierRef.run` counts one raw assistant message, one per Responses assistant-side item), then applies `normalizeMessages`. Before, it restored on the normalized messages, so Responses runs could not line up (manager ruling 3, option A). No assertion changed. | `server/test/fixtures/rewrite/harness.ts` (`ReplayHarness.ingest`) | the 88 harness-blocked T8 cells (84 matrix cells with R first or middle, 4 "R diagonal ... companions") and the stored-continuation case now pass | 2.6, 6.4 steps 1-2 |
+
+With the fixes merged, the tests that this section listed as failing on D-1..D-10 pass unchanged (C17, C18, E4, E6, E7, P2, the D-3 golden echoes, D-8 attribution, D-9 Google render), as do the two C7 `responsesReplayCodec` cases that encode one run per Responses item.
