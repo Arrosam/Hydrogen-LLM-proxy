@@ -50,7 +50,8 @@ export class ServiceFactory implements ServiceResolver {
   }
 
   /** Build every nested resolver from the original graph, including definitions
-   * and tools subsequently renamed, disabled or removed from operator config. */
+   * subsequently renamed, disabled or removed from operator config. Callers
+   * continuing a saved session pass it through `withLiveTools` first. */
   fromSnapshot(snapshot: ServiceSnapshot): { executor: ModelService; isAgent: boolean } {
     if (snapshot.version !== 1) throw new Error("Unsupported service snapshot version");
     const frozen = structuredClone(snapshot);

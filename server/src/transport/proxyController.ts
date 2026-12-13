@@ -12,6 +12,7 @@ import {
   type StreamAccumulator,
 } from "../core/ir/stream";
 import { ZERO_USAGE, type Usage } from "../core/ir/usage";
+import { estimateRequestTokens, settleUsage } from "../core/ir/usageEstimate";
 import { missingAnswerReason, requireAnswer } from "../core/ir/answer";
 import { UpstreamStreamError } from "../core/ir/toolArguments";
 import type { AttemptFailure } from "../execution/steps";
@@ -230,19 +231,19 @@ export class ProxyController {
 
   register(app: FastifyInstance): void {
     const { tokens } = this.deps;
-    app.post("/v1/chat/completions", { preHandler: requireClientToken(tokens, "openai_completion") }, (req, reply) =>
+    app.post("/v1/chat/completions", { onRequest: requireClientToken(tokens, "openai_completion") }, (req, reply) =>
       this.handleChat(req, reply, "openai_completion"),
     );
-    app.post("/v1/messages", { preHandler: requireClientToken(tokens, "anthropic") }, (req, reply) =>
+    app.post("/v1/messages", { onRequest: requireClientToken(tokens, "anthropic") }, (req, reply) =>
       this.handleChat(req, reply, "anthropic"),
     );
-    app.post("/v1/responses", { preHandler: requireClientToken(tokens, "openai_responses") }, (req, reply) =>
+    app.post("/v1/responses", { onRequest: requireClientToken(tokens, "openai_responses") }, (req, reply) =>
       this.handleChat(req, reply, "openai_responses"),
     );
     app.get(
       "/v1/models",
       {
-        preHandler: (req: FastifyRequest, reply: FastifyReply) => {
+        onRequest: (req: FastifyRequest, reply: FastifyReply) => {
           const family: Family = req.headers["anthropic-version"] ? "anthropic" : "openai_completion";
           return requireClientToken(tokens, family, false)(req, reply);
         },
@@ -614,6 +615,9 @@ export class ProxyController {
     // written when the last chunk has been relayed, which can be minutes later;
     // until this changed, the full translated conversation stayed live that whole
     // time for no purpose other than being serialized at the end.
+    // Sized while the body still exists: if the client hangs up before the
+    // upstream's final usage frame, this is what the prompt is charged as.
+    const promptEstimate = estimateRequestTokens(value.upstreamRequest);
     const upstreamPayload = this.deps.logger.capture(value.upstreamRequest);
     value.upstreamRequest = {};
 
@@ -691,7 +695,7 @@ export class ProxyController {
         // Only now can we tell whether the client actually got the response.
         const flushed = await settled;
 
-        const usage: Usage = acc.usage ?? { ...ZERO_USAGE, incomplete: true };
+        const usage: Usage = settleUsage(acc.usage, promptEstimate, acc.text + acc.reasoning + acc.toolCalls.map(call => call.args).join(""));
         const responseBody: Record<string, unknown> = {
           streamed: true, role: "assistant", content: acc.text, stop_reason: acc.stopReason, usage,
         };

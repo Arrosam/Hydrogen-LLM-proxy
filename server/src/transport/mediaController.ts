@@ -17,7 +17,7 @@ import {
   videosUrl,
   type UpstreamProvider,
 } from "../core/upstream/endpoints";
-import { formFieldValue, readMultipartField, rewriteMultipartField, upsertMultipartField } from "../core/upstream/multipart";
+import { formFieldValue, multipartBoundary, multipartContentType, readMultipartField, rewriteMultipartField, upsertMultipartField } from "../core/upstream/multipart";
 import { classifyError, runSteps, type AttemptResult, type RunOutput } from "../execution/steps";
 import { isAgent, serviceCategory, stepOverrides, type ServiceCategory, type ServiceStep, type ServiceSteps } from "../execution/definition";
 import { MEDIA_FAMILIES, type ResolvedTarget } from "../catalog/catalog";
@@ -136,7 +136,7 @@ export class MediaController {
   }
 
   register(app: FastifyInstance): void {
-    const pre = { preHandler: requireClientToken(this.deps.tokens, "openai_completion") };
+    const pre = { onRequest: requireClientToken(this.deps.tokens, "openai_completion") };
     app.post("/v1/embeddings", pre, (req, reply) => this.withWork(req, () => this.handleJson(req, reply, "embedding")));
     app.post("/v1/rerank", pre, (req, reply) => this.withWork(req, () => this.handleJson(req, reply, "rerank")));
     app.post("/v1/systemone", pre, (req, reply) => this.withWork(req, () => this.handleJson(req, reply, "classification")));
@@ -152,7 +152,7 @@ export class MediaController {
     app.post("/v1/videos", pre, (req, reply) => this.withWork(req, () => this.handleJson(req, reply, "video")));
     app.post("/v1/audio/speech", pre, (req, reply) => this.withWork(req, () => this.handleSpeech(req, reply)));
     app.post("/v1/audio/transcriptions", pre, (req, reply) => this.withWork(req, () => this.handleMultipart(req, reply, "stt")));
-    const videoRead = { preHandler: requireClientToken(this.deps.tokens, "openai_completion", false) };
+    const videoRead = { onRequest: requireClientToken(this.deps.tokens, "openai_completion", false) };
     app.get("/v1/videos/:id", videoRead, (req, reply) => this.handleVideoGet(req, reply, false));
     app.get("/v1/videos/:id/content", videoRead, (req, reply) => this.handleVideoGet(req, reply, true));
   }
@@ -421,7 +421,7 @@ export class MediaController {
         return { ok: false, status: 0, kind: "error", message: "multipart body has no 'model' field to rewrite" };
       }
       const headers = buildHeaders(target.upstream);
-      headers["content-type"] = String(contentType);
+      headers["content-type"] = multipartContentType(multipartBoundary(contentType) ?? "");
       const r = await this.deps.transport.postRaw(mediaUrl(category, target.upstream, suffix), headers, rewritten, {
         timeoutMs: def.timeoutMs, signal, proxy: target.upstream.proxy,
       });

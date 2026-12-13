@@ -1,6 +1,6 @@
 import { providerErrorEvent } from "../upstream/providerError";
 import { decodeReasoning, encodeReasoning } from "./reasoningBridge";
-import { Request, type RenderTarget } from "../ir/request";
+import type { RenderTarget } from "../ir/request";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   normalizeMessages,
@@ -15,17 +15,24 @@ import {
   type ToolChoice,
   type ToolUsePart,
 } from "../ir/content";
-import type { GenerationParams, ThinkingLevel } from "../ir/params";
+import { asEffortLevel, type GenerationParams, type ThinkingLevel } from "../ir/params";
 import { ThinkingPolicy } from "../ir/thinking";
-import { parseSSE, safeParseJson, type StreamContext, type StreamEvent } from "../ir/stream";
+import { frameData, parseSSE, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
-import { applyNonCanonical, assertToolFamily, collectPassthrough, num, numOrUndef, safeJsonParse } from "./wire";
+import {
+  applyNonCanonical,
+  assertOwnFileId,
+  assertToolFamily,
+  collectPassthrough,
+  num,
+  numOrUndef,
+  renderToolList,
+  safeJsonParse,
+} from "./wire";
 import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
-import type { SendTarget, Transport } from "../upstream/transport";
-import type { RelayResult, SendResult } from "../upstream/outcome";
-import { relayStream, sendBuffered } from "../upstream/roundtrip";
+import { WireRequest } from "./base";
 
 // --- stop reason mapping -------------------------------------------------
 
@@ -201,11 +208,8 @@ function documentSource(source: FileSource): unknown {
     case "base64":
       return { type: "base64", media_type: source.mediaType, data: source.data };
     case "file_id":
-      if (source.family === "anthropic") return { type: "file", file_id: source.id };
-      throw new FormatConversionError(
-        `cannot send a ${source.family} file_id ("${source.id}") to an Anthropic provider: ` +
-          `a file id only resolves in the API that issued it`,
-      );
+      assertOwnFileId(source, "anthropic", "Anthropic");
+      return { type: "file", file_id: source.id };
   }
 }
 
@@ -335,8 +339,7 @@ function parseThinking(body: Record<string, unknown>): ThinkingLevel | undefined
   }
   if (cfg.type === "adaptive") {
     const effort = (body.output_config as Record<string, unknown> | undefined)?.effort;
-    if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh" || effort === "max") return effort;
-    return "enabled";
+    return asEffortLevel(effort) ?? "enabled";
   }
   return undefined;
 }
@@ -383,7 +386,7 @@ function parseParams(body: Record<string, unknown>): GenerationParams {
   return params;
 }
 
-export class AnthropicRequest extends Request {
+export class AnthropicRequest extends WireRequest {
   readonly family = "anthropic" as const;
 
   static parse(body: Record<string, unknown>): AnthropicRequest {
@@ -455,14 +458,14 @@ export class AnthropicRequest extends Request {
     const replayable = this.systemBlocks && systemToText(this.systemBlocks) === this.system;
     if (replayable) out.system = this.systemBlocks;
     else if (this.system) out.system = this.system;
-    if (this.tools) {
-      // Same-family native tools replay verbatim. Foreign raw declarations
-      // were explicitly rejected before reaching this renderer.
-      const rendered = this.tools
-        .filter((t) => !t.raw || t.raw.family === "anthropic")
-        .map((t) => (t.raw ? t.raw.value : { name: t.name, description: t.description, input_schema: t.parameters, ...(t.cacheControl != null ? { cache_control: t.cacheControl } : {}) }));
-      if (rendered.length) out.tools = rendered;
-    }
+    // Same-family native tools replay verbatim. Foreign raw declarations were
+    // explicitly rejected before reaching this renderer.
+    renderToolList(out, this.tools, this.family, (t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.parameters,
+      ...(t.cacheControl != null ? { cache_control: t.cacheControl } : {}),
+    }));
     if (this.toolChoice) out.tool_choice = toolChoiceToAnthropic(this.toolChoice);
     // OpenAI's parallel_tool_calls=false translates to this wire's
     // tool_choice.disable_parallel_tool_use (tool_choice defaults to auto).
@@ -535,19 +538,6 @@ export class AnthropicRequest extends Request {
     }
     return out;
   }
-
-  /** Rebuild any canonical Request as an Anthropic Messages request. */
-  static construct(base: Request): AnthropicRequest {
-    return new AnthropicRequest(base.data());
-  }
-
-  send(transport: Transport, target: SendTarget): Promise<SendResult> {
-    return sendBuffered(this, transport, target);
-  }
-
-  relay(transport: Transport, target: SendTarget): Promise<RelayResult> {
-    return relayStream(this, transport, target);
-  }
 }
 
 export class AnthropicResponse extends Response {
@@ -557,26 +547,23 @@ export class AnthropicResponse extends Response {
     const content = blocksToParts(body.content).filter(
       (p) => p.type === "text" || p.type === "tool_use" || p.type === "reasoning" || p.type === "server_tool_result",
     );
-    const usage = (body.usage ?? {}) as Record<string, unknown>;
-    const completionTokens = numOrUndef(usage.output_tokens) ?? 0;
-    const reasoningTokens = thinkingTokens(usage);
-    const cachedInputTokens = numOrUndef(usage.cache_read_input_tokens);
-    const cacheCreationInputTokens = numOrUndef(usage.cache_creation_input_tokens);
-    // This wire reports `input_tokens` EXCLUSIVE of both cache counters; the
-    // canonical prompt count includes them (ir/usage.ts).
-    const promptTokens = foldCacheIntoPrompt(numOrUndef(usage.input_tokens) ?? 0, cachedInputTokens, cacheCreationInputTokens);
+    const rawUsage = (body.usage ?? {}) as Record<string, unknown>;
     return new AnthropicResponse({
       id: String(body.id ?? genId("msg")),
       model: String(body.model ?? ""),
       created: nowSeconds(),
       content,
       stopReason: stopReasonToStop(body.stop_reason as string | null),
-      usage: {
-        promptTokens, completionTokens, totalTokens: promptTokens + completionTokens,
-        ...(reasoningTokens != null ? { reasoningTokens } : {}),
-        ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
-        ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
-      },
+      // This wire reports `input_tokens` EXCLUSIVE of both cache counters; the
+      // converter folds it back into the canonical inclusive prompt count
+      // (ir/usage.ts) exactly as the streamed path does.
+      usage: usageOf(
+        numOrUndef(rawUsage.input_tokens) ?? 0,
+        numOrUndef(rawUsage.output_tokens) ?? 0,
+        numOrUndef(rawUsage.cache_read_input_tokens),
+        numOrUndef(rawUsage.cache_creation_input_tokens),
+        thinkingTokens(rawUsage),
+      ),
     });
   }
 
@@ -626,15 +613,17 @@ export class AnthropicResponse extends Response {
       content,
       stop_reason: stopToAnthropic(this.stopReason),
       stop_sequence: null,
-      usage: {
-        // Back to this wire's exclusive convention: its clients add the three
-        // together, so leaving the cache share inside input_tokens would make
-        // every cached turn count twice.
-        input_tokens: uncachedPromptTokens(this.usage), output_tokens: this.usage.completionTokens,
-        ...(this.usage.reasoningTokens != null ? { output_tokens_details: { thinking_tokens: this.usage.reasoningTokens } } : {}),
-        ...(this.usage.cachedInputTokens != null ? { cache_read_input_tokens: this.usage.cachedInputTokens } : {}),
-        ...(this.usage.cacheCreationInputTokens != null ? { cache_creation_input_tokens: this.usage.cacheCreationInputTokens } : {}),
-      },
+      // Back to this wire's exclusive convention: its clients add the three
+      // together, so leaving the cache share inside input_tokens would make
+      // every cached turn count twice. One emitter for both the buffered and
+      // streamed replies keeps those two answers equal.
+      usage: streamUsage(
+        uncachedPromptTokens(this.usage),
+        this.usage.completionTokens,
+        this.usage.cachedInputTokens,
+        this.usage.cacheCreationInputTokens,
+        this.usage.reasoningTokens,
+      ),
     };
   }
 
@@ -650,6 +639,8 @@ export class AnthropicResponse extends Response {
     // streaming path dropped while the buffered path kept it -- so the same
     // request billed a cache write invisibly when it streamed.
     let cacheCreationInputTokens: number | undefined;
+    // First message_start wins; see the duplicate guard below.
+    let started = false;
     const toolBlocks = new Set<number>();
     const initialToolInput = new Map<number, unknown>();
     const toolHasDelta = new Set<number>();
@@ -662,7 +653,11 @@ export class AnthropicResponse extends Response {
     const thinkingBlocks = new Map<number, { signature?: string; redacted?: boolean }>();
 
     for await (const frame of parseSSE(readable)) {
-      const data = safeParseJson(frame.data);
+      // Some compatible gateways end the body with OpenAI's sentinel even on
+      // this wire; it terminates the stream either way, and without a
+      // message_stop the finish below is correctly reported as incomplete.
+      if (frame.data.trim() === "[DONE]") break;
+      const data = frameData(frame);
       if (!data) continue;
       const type = frame.event ?? String(data.type ?? "");
       if (type === "error" || data.error != null) {
@@ -672,6 +667,12 @@ export class AnthropicResponse extends Response {
 
       switch (type) {
         case "message_start": {
+          // A second message_start is malformed upstream data. The stream has
+          // already announced its identity and usage, so resetting them would
+          // rewrite accounting the client already saw (and emit a second
+          // `start`). DSH rejects the duplicate; the proxy keeps the first.
+          if (started) break;
+          started = true;
           const message = (data.message ?? {}) as Record<string, unknown>;
           const usage = (message.usage ?? {}) as Record<string, unknown>;
           inputTokens = num(usage.input_tokens);
@@ -704,7 +705,7 @@ export class AnthropicResponse extends Response {
           } else if (block.type === "tool_use") {
             toolBlocks.add(index);
             initialToolInput.set(index, block.input ?? {});
-            yield { type: "tool_start", index, id: String(block.id ?? genId("toolu")), name: String(block.name ?? "") };
+            yield { type: "tool_start", index, id: String(block.id ?? genId("toolu")), name: String(block.name ?? ""), family: "anthropic" };
           } else if (block.type === "text") {
             if (typeof block.text === "string" && block.text) yield { type: "text_delta", text: block.text };
           } else if (block.type === "thinking" || block.type === "redacted_thinking") {

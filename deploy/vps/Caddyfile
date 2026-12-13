@@ -5,6 +5,10 @@
 {$HYDROGEN_DOMAIN} {
 	encode zstd gzip
 
+	# Browsers must never fall back to plain HTTP for this host once they have
+	# seen it over TLS: that fallback is where a session cookie would leak.
+	header Strict-Transport-Security "max-age=31536000"
+
 	reverse_proxy hydrogen:8080 {
 		# Streaming correctness, not tuning. Two defaults would break Hydrogen:
 		#

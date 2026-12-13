@@ -150,6 +150,9 @@ function shouldAdvance(advanceOn: AdvanceTrigger[] | undefined, f: AttemptFailur
 export function classifyError(e: unknown): { kind: FailureKind; message: string } {
   const message = e instanceof Error ? e.message : String(e);
   const name = e instanceof Error ? e.name : "";
+  // A 200 body that is not a decodable stream is a delivery failure: retrying
+  // can fix a gateway glitch, and Reliable Streaming's defaults expect to.
+  if (name === "MalformedStreamError") return { kind: "network", message };
   if (["UpstreamUrlError", "FormatConversionError", "UpstreamStreamError"].includes(name)) return { kind: "error", message };
   if (name === "TimeoutError" || name === "AbortError" || /timed out|timeout/i.test(message)) {
     return { kind: "timeout", message };

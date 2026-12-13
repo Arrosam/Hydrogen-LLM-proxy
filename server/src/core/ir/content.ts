@@ -6,6 +6,8 @@
  * whether it is the client's (ingress) or the upstream's (egress) side.
  */
 
+import type { Family } from "./params";
+
 export interface TextPart {
   type: "text";
   text: string;
@@ -71,6 +73,15 @@ export interface ToolUsePart {
     execution?: "started" | "completed";
     /** Private saved-response claim owner; only its runner may publish a receipt. */
     claimedBy?: string };
+  /** Verbatim JSON argument text from the wire that produced this call, when
+   * that wire carried arguments as text. DSH keeps tool-call arguments as raw
+   * JSON strings end to end; same-family replay emits this text unchanged
+   * ({@link toolArgumentsText}), while every other family renders `input`.
+   * Absent when the wire delivered an object (Anthropic JSON response bodies). */
+  argumentsText?: string;
+  /** Wire family that supplied {@link argumentsText}; the text is replayable
+   * only to that family. */
+  argumentsOrigin?: Family;
 }
 
 export interface ToolResultPart {
@@ -208,11 +219,25 @@ export function reasoningOf(parts: ContentPart[]): string {
     .join("");
 }
 
-/** The tool calls in a content array, name + JSON-stringified arguments. */
+/**
+ * The JSON argument text a string-argument wire should emit for one tool call.
+ *
+ * DSH's assembler keeps tool-call arguments as raw JSON strings end to end. A
+ * same-family replay here emits the text the wire delivered, so key order,
+ * number spelling and values `JSON.parse` cannot round-trip (`1e400` becomes
+ * `Infinity`, then `null`) survive; any other family renders the parsed `input`.
+ */
+export function toolArgumentsText(part: ToolUsePart, family: Family): string {
+  return part.argumentsText !== undefined && part.argumentsOrigin === family
+    ? part.argumentsText
+    : JSON.stringify(part.input ?? {});
+}
+
+/** The tool calls in a content array, name + JSON argument text. */
 export function toolCallsOf(parts: ContentPart[]): Array<{ id: string; name: string; args: string }> {
   return parts
     .filter((p): p is ToolUsePart => p.type === "tool_use")
-    .map((p) => ({ id: p.id, name: p.name, args: JSON.stringify(p.input ?? {}) }));
+    .map((p) => ({ id: p.id, name: p.name, args: p.argumentsText ?? JSON.stringify(p.input ?? {}) }));
 }
 
 /**

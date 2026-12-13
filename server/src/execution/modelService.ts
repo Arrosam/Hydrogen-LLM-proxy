@@ -46,6 +46,9 @@ function resolveRate(r: number | (() => number) | undefined): number {
 export interface ServiceDeps {
   catalog: Catalog;
   transport: Transport;
+  /** Fetches URLs taken from a request body, under the strict address policy.
+   * Optional so chat-only test stubs stay valid; absent means `transport`. */
+  clientUrlTransport?: Transport;
   /** Optional active-request registry for real-time progress tracking. */
   progress?: ActiveRequestRegistry | null;
   /** Token rate (tokens/second) for simulated/fabricated streams. Default 2000.
@@ -201,7 +204,7 @@ export class ModelService {
   ): Promise<Request> {
     if (!needsUrlFileInlining(merged, family)) return merged;
     prog?.record("llm", "llm.files", `downloading URL attachment(s) to inline for ${family}`, { family });
-    return inlineUrlFiles(merged, family, this.deps.transport, opts);
+    return inlineUrlFiles(merged, family, this.deps.clientUrlTransport ?? this.deps.transport, opts);
   }
 
   async invoke(request: Request, overrides?: RequestOverrides, opts: InvokeOptions = {}): Promise<Invocation> {

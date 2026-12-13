@@ -15,7 +15,19 @@ export type Family = typeof FAMILIES[number];
 
 /** Named reasoning-effort levels (OpenAI `reasoning_effort`; mapped to a token
  * budget on Anthropic upstreams). */
-export type EffortLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type EffortLevel = typeof EFFORT_LEVELS[number];
+
+/**
+ * The effort level a wire value names, or undefined when it names none.
+ *
+ * All three families accept the same six level words, so the vocabulary lives
+ * here once: a family parser only decides what a NON-level value means for its
+ * own wire (disabled, a native thinking object, or nothing at all).
+ */
+export function asEffortLevel(value: unknown): EffortLevel | undefined {
+  return (EFFORT_LEVELS as readonly unknown[]).includes(value) ? value as EffortLevel : undefined;
+}
 
 /**
  * Extended-thinking configuration, normalized across providers.

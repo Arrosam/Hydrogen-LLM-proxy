@@ -24,8 +24,9 @@ services:
       PORT: 8080
       DATA_DIR: /data
       NODE_ENV: production
-      # "auto" marks the session cookie Secure only when X-Forwarded-Proto says
-      # https. Correct for both phases: plain HTTP now, Caddy-fronted TLS later.
+      # "auto" marks the session cookie Secure only when the request is known to
+      # be https. Right for this plain-HTTP phase; the TLS overlay overrides it
+      # (and sets TRUST_PROXY) because the hop from Caddy is always plain HTTP.
       COOKIE_SECURE: ${COOKIE_SECURE:-auto}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       # Blank: a temporary password is generated and printed once in the logs on

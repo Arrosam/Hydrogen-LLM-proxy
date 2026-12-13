@@ -27,6 +27,11 @@ function inV4Cidr(ipInt: number, base: string, bits: number): boolean {
   return (ipInt & mask) === (v4ToInt(base) & mask);
 }
 
+/** Cloud metadata endpoints that live in ranges `allowPrivate` would otherwise
+ * open (CGNAT and unique-local). They stay blocked unless explicitly allowlisted. */
+const ALIBABA_METADATA_V4 = "100.100.100.200";
+const AWS_METADATA_V6_PREFIX = [0xfd00, 0x0ec2]; // fd00:ec2::/32
+
 function v4IntBlocked(n: number, allowPrivate: boolean): boolean {
   // Always blocked, even when private upstreams are allowed: "this host",
   // link-local (includes 169.254.169.254 cloud metadata), and broadcast.
@@ -34,6 +39,7 @@ function v4IntBlocked(n: number, allowPrivate: boolean): boolean {
   if (inV4Cidr(n, "169.254.0.0", 16)) return true;
   if (inV4Cidr(n, "255.255.255.255", 32)) return true;
   if (inV4Cidr(n, "224.0.0.0", 4)) return true; // multicast, never a unicast upstream
+  if (n === v4ToInt(ALIBABA_METADATA_V4)) return true;
   if (allowPrivate) return false;
   return (
     inV4Cidr(n, "127.0.0.0", 8) ||
@@ -112,6 +118,7 @@ function isBlockedV6(ip: string, allowPrivate: boolean): boolean {
     return v4IntBlocked(((h[6] << 16) >>> 0) + h[7], allowPrivate);
   }
   if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local -- always blocked
+  if (AWS_METADATA_V6_PREFIX.every((g, i) => h[i] === g)) return true;
   if ((h[0] & 0xfe00) === 0xfc00) return !allowPrivate; // fc00::/7 unique-local
   return false;
 }
@@ -148,19 +155,18 @@ function entryMatchesIp(entry: string, addrs: string[]): boolean {
   return false;
 }
 
-function hostAllowed(host: string, addrs: string[], allowlist: string[]): boolean {
+const normalizedEntries = (allowlist: string[]): string[] => allowlist.map((raw) => raw.trim().toLowerCase()).filter(Boolean);
+
+/** A hostname entry (exact, or a ".suffix") trusts the whole host, whatever it resolves to. */
+function hostnameAllowed(host: string, allowlist: string[]): boolean {
   const h = host.toLowerCase();
-  for (const raw of allowlist) {
-    const entry = raw.trim().toLowerCase();
-    if (!entry) continue;
-    if (entry.startsWith(".")) {
-      if (h === entry.slice(1) || h.endsWith(entry)) return true;
-    } else if (h === entry) {
-      return true;
-    }
-    if (entryMatchesIp(entry, addrs)) return true;
-  }
-  return false;
+  return normalizedEntries(allowlist).some((entry) => (entry.startsWith(".") ? h === entry.slice(1) || h.endsWith(entry) : h === entry));
+}
+
+/** An IP/CIDR entry exempts only the addresses it matches -- never the other
+ * addresses of a host that merely resolves to one of them as well. */
+function addressAllowed(addr: string, allowlist: string[]): boolean {
+  return normalizedEntries(allowlist).some((entry) => entryMatchesIp(entry, [addr]));
 }
 
 /** Parse without silently accepting userinfo credentials or fragments. */
@@ -260,9 +266,9 @@ export class SsrfGuard {
     }
 
     const allowlist = this.cfg.allowlist();
-    if (!(allowlist.length && hostAllowed(host, addrs, allowlist))) {
+    if (!hostnameAllowed(host, allowlist)) {
       for (const addr of addrs) {
-        if (isBlockedAddress(addr, this.allowPrivate())) {
+        if (!addressAllowed(addr, allowlist) && isBlockedAddress(addr, this.allowPrivate())) {
           throw new UpstreamUrlError(
             `upstream host "${host}" resolves to a disallowed address (${addr}). ` +
               `Private, loopback, and link-local upstreams are blocked; ` +

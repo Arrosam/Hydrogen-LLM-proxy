@@ -16,11 +16,16 @@ import { MediaController } from "./transport/mediaController";
 import { toolDiscoveryRoutes } from "./transport/toolDiscoveryRoutes";
 
 const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB (allow image payloads)
+/** Ceiling on how long a client may take to deliver one complete request.
+ * Fastify's default is 0 (unbounded), which lets a trickled body hold its
+ * buffer forever. It bounds the REQUEST only: long responses are unaffected. */
+const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 
 export async function buildApp(c: Container): Promise<FastifyInstance> {
   const cfg = c.config;
   const app = Fastify({
     bodyLimit: MAX_BODY_BYTES,
+    requestTimeout: REQUEST_TIMEOUT_MS,
     // Honour X-Forwarded-* only as far as the operator declared (TRUST_PROXY).
     // Trusting unconditionally would let a directly exposed instance rotate
     // its rate-limit key with a spoofed X-Forwarded-For. Fastify 5.12 does

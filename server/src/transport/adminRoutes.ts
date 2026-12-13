@@ -29,7 +29,7 @@ export async function adminRoutes(app: FastifyInstance, c: Container): Promise<v
   await app.register((scoped) => checkRoutes(scoped, c));
 
   await app.register(async (scoped) => {
-    scoped.addHook("preHandler", sessionGuard);
+    scoped.addHook("onRequest", sessionGuard);
     await scoped.register((s) => userRoutes(s, c), { prefix: "/users" });
     await scoped.register((s) => providerRoutes(s, c), { prefix: "/providers" });
     await scoped.register((s) => proxyRoutes(s, c), { prefix: "/proxies" });

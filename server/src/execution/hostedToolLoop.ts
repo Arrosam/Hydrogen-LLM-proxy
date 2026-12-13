@@ -3,6 +3,7 @@ import type { Request } from "../core/ir/request";
 import type { ContentPart, Message, ToolResultPart, ToolUsePart } from "../core/ir/content";
 import { collectStream, withoutReasoning, type StreamEvent } from "../core/ir/stream";
 import { addUsage, ZERO_USAGE, type Usage } from "../core/ir/usage";
+import { estimateRequestTokens, settleUsage } from "../core/ir/usageEstimate";
 import type { Transport } from "../core/upstream/transport";
 import { missingAnswerReason } from "../core/ir/answer";
 import { failureMessage, failureStatus } from "../core/proxy/errors";
@@ -246,14 +247,20 @@ export async function runHostedTools(
       }
       const stream = inv.result.value;
       call.request = serializeForLog(stream.upstreamRequest, logMaxChars());
-      let roundUsage: Usage = { ...ZERO_USAGE };
+      // An interrupted round has no final usage frame; charge what was observed.
+      let roundUsage: Usage = { ...ZERO_USAGE, incomplete: true };
+      let roundOutput = "";
+      const promptEstimate = estimateRequestTokens(stream.upstreamRequest);
       const events = stream.dropReasoning ? withoutReasoning(stream.events) : stream.events;
       const pending: StreamEvent[] = [];
       let pendingBytes = 0;
       async function* raw(): AsyncGenerator<StreamEvent> {
         for await (const event of events) {
           options.signal?.throwIfAborted();
-          if (event.type === "usage" || event.type === "finish" && event.usage) roundUsage = event.usage!;
+          if (event.type === "usage") roundUsage = { ...event.usage, incomplete: true };
+          else if (event.type === "finish" && event.usage) roundUsage = event.usage;
+          else if (event.type === "text_delta" || event.type === "reasoning_delta") roundOutput += event.text;
+          else if (event.type === "tool_args_delta") roundOutput += event.delta;
           if (event.type === "finish" && (event.incomplete || event.error)) throw new HostedRunError(event.error ?? "Upstream stream was interrupted", event.failure?.status ?? 502, roundUsage, calls);
           pendingBytes += Buffer.byteLength(JSON.stringify(event));
           if (pendingBytes > 25 * 1024 * 1024) throw new Error("Model presentation buffer exceeds 25 MiB");
@@ -273,6 +280,7 @@ export async function runHostedTools(
       let collected;
       try { collected = await collectStream(observe()); }
       catch (error) {
+        roundUsage = settleUsage(roundUsage, promptEstimate, roundOutput);
         usage = addUsage(usage, roundUsage); call.usage = roundUsage; call.status = options.signal?.aborted ? 499 : error instanceof HostedRunError ? error.statusCode : 502;
         call.latencyMs = Date.now() - started; call.error = error instanceof Error ? error.message : "Model stream failed";
         fail(call.error, call.status);

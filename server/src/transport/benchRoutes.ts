@@ -84,14 +84,14 @@ const ChatSchema = z.object({
   /** The wire the bench speaks: `body` is parsed as this, and the answer is
    * rendered back into it. */
   ingress: FamilySchema,
-  body: z.record(z.unknown()),
+  body: z.record(z.string(), z.unknown()),
   timeoutMs: z.number().int().min(1_000).max(3_600_000).optional(),
 });
 
 const MediaSchema = z.object({
   target: TargetSchema,
   category: ServiceCategorySchema,
-  body: z.record(z.unknown()),
+  body: z.record(z.string(), z.unknown()),
   /** For `stt`: the recording to transcribe, as base64. Assembled into a
    * multipart form here so the bench page can post plain JSON. */
   file: z

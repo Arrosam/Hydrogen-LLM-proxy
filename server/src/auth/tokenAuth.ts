@@ -15,7 +15,8 @@ export function extractPresentedToken(req: FastifyRequest): string | null {
 }
 
 /**
- * preHandler factory: authenticate the client token and enforce enabled/expiry/
+ * onRequest hook factory (header-only, so it runs before the body is read and
+ * an unauthenticated caller cannot make the server buffer one): authenticate the client token and enforce enabled/expiry/
  * quota. Errors are returned in the client's wire format. The token repo is
  * injected (no global DB access).
  */

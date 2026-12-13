@@ -1,7 +1,8 @@
 /** Small wire-format coercion helpers shared by the format subclasses. */
 
-import type { ImagePart, Tool, ToolChoice } from "../ir/content";
+import type { FileSource, ImagePart, Tool, ToolChoice } from "../ir/content";
 import type { Family, GenerationParams } from "../ir/params";
+import type { Usage } from "../ir/usage";
 import { FormatConversionError } from "./errors";
 
 /** Raw provider tools/choices have no portable client-function equivalent. */
@@ -9,6 +10,80 @@ export function assertToolFamily(tools: Tool[] | undefined, choice: ToolChoice |
   const foreign = tools?.find(tool => tool.raw && tool.raw.family !== family);
   if (foreign?.raw) throw new FormatConversionError(`Tool '${foreign.name}' from ${foreign.raw.family} cannot be sent to ${family}`);
   if (choice?.type === "raw" && choice.family !== family) throw new FormatConversionError(`Native tool_choice from ${choice.family} cannot be sent to ${family}`);
+}
+
+/**
+ * Emit a request's tool list in the family's own schema.
+ *
+ * A native declaration is replayed verbatim to the family that issued it;
+ * `assertToolFamily` has already rejected a foreign one, so the filter only
+ * drops declarations a mixed override list carried alongside. `shape` is the
+ * family's only wire-specific part.
+ */
+export function renderToolList(
+  out: Record<string, unknown>,
+  tools: Tool[] | undefined,
+  family: Family,
+  shape: (tool: Tool) => unknown,
+): void {
+  if (!tools) return;
+  const rendered = tools.filter(t => !t.raw || t.raw.family === family).map(t => (t.raw ? t.raw.value : shape(t)));
+  if (rendered.length) out.tools = rendered;
+}
+
+/**
+ * `tool_choice` as both OpenAI-shaped wires spell the string cases. The object
+ * case differs by one nesting level, so the caller supplies `nameOf`.
+ */
+export function parseOpenAiToolChoice(
+  raw: unknown,
+  family: Family,
+  nameOf: (choice: Record<string, unknown>) => string | undefined,
+): ToolChoice | undefined {
+  if (raw == null) return undefined;
+  if (raw === "auto") return { type: "auto" };
+  if (raw === "none") return { type: "none" };
+  if (raw === "required") return { type: "required" };
+  if (typeof raw === "object") {
+    const choice = raw as Record<string, unknown>;
+    const name = nameOf(choice);
+    return name ? { type: "tool", name } : { type: "raw", family, value: choice };
+  }
+  return undefined;
+}
+
+/** Canonical `tool_choice` back onto an OpenAI-shaped wire; `toolOf` is the family's tool-selection shape. */
+export function writeOpenAiToolChoice(choice: ToolChoice, toolOf: (name: string) => unknown): unknown {
+  switch (choice.type) {
+    case "auto":
+      return "auto";
+    case "none":
+      return "none";
+    case "required":
+      return "required";
+    case "tool":
+      return toolOf(choice.name);
+    case "raw":
+      return choice.value;
+  }
+}
+
+/**
+ * A file id is a handle into ONE provider's own storage: the id means nothing
+ * to another API and forwarding it either 404s upstream or, worse, resolves to
+ * an unrelated document. Every family that supports file ids shares this rule,
+ * so the sentence (and the invariant) lives once.
+ */
+export function assertOwnFileId(
+  source: Extract<FileSource, { kind: "file_id" }>,
+  family: Family,
+  providerLabel: string,
+): void {
+  if (source.family === family) return;
+  throw new FormatConversionError(
+    `cannot send a ${source.family} file_id ("${source.id}") to an ${providerLabel} provider: ` +
+      `a file id only resolves in the API that issued it`,
+  );
 }
 
 /**
@@ -124,4 +199,62 @@ export function applyNonCanonical(out: Record<string, unknown>, p: GenerationPar
     }
   }
   if (p.extra) Object.assign(out, p.extra);
+}
+
+/**
+ * The key pairs the two OpenAI-shaped wires use for the same canonical usage.
+ *
+ * Both report ONE inclusive prompt count plus optional cache/reasoning detail
+ * objects; only the spelling differs. One table and one mapping keep the four
+ * sites that read or emit this shape from drifting apart -- a drift that already
+ * cost a cache count on one of them.
+ */
+export interface OpenAiUsageKeys {
+  prompt: string;
+  completion: string;
+  total: string;
+  promptDetails: string;
+  completionDetails: string;
+}
+
+export const OPENAI_COMPLETION_USAGE_KEYS: OpenAiUsageKeys = {
+  prompt: "prompt_tokens",
+  completion: "completion_tokens",
+  total: "total_tokens",
+  promptDetails: "prompt_tokens_details",
+  completionDetails: "completion_tokens_details",
+};
+
+export const OPENAI_RESPONSES_USAGE_KEYS: OpenAiUsageKeys = {
+  prompt: "input_tokens",
+  completion: "output_tokens",
+  total: "total_tokens",
+  promptDetails: "input_tokens_details",
+  completionDetails: "output_tokens_details",
+};
+
+/** Canonical usage from an OpenAI-shaped usage object (buffered response body). */
+export function parseOpenAiUsage(usage: Record<string, unknown>, keys: OpenAiUsageKeys): Usage {
+  const promptTokens = numOrUndef(usage[keys.prompt]) ?? 0;
+  const completionTokens = numOrUndef(usage[keys.completion]) ?? 0;
+  const cachedInputTokens = openAiCachedTokens(usage);
+  const reasoningTokens = numOrUndef((usage[keys.completionDetails] as Record<string, unknown> | undefined)?.reasoning_tokens);
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: numOrUndef(usage[keys.total]) ?? promptTokens + completionTokens,
+    ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
+    ...(reasoningTokens != null ? { reasoningTokens } : {}),
+  };
+}
+
+/** An OpenAI-shaped usage object for this wire (buffered render and SSE finish). */
+export function renderOpenAiUsage(u: Usage, keys: OpenAiUsageKeys): Record<string, unknown> {
+  return {
+    [keys.prompt]: u.promptTokens,
+    [keys.completion]: u.completionTokens,
+    [keys.total]: u.totalTokens,
+    ...(u.cachedInputTokens != null ? { [keys.promptDetails]: { cached_tokens: u.cachedInputTokens } } : {}),
+    ...(u.reasoningTokens != null ? { [keys.completionDetails]: { reasoning_tokens: u.reasoningTokens } } : {}),
+  };
 }

@@ -9,10 +9,16 @@
  * formattable) while its size is bounded.
  */
 
+/** Pretty-print indentation, shared with the size estimate that must match it. */
+const INDENT = 2;
+/** Shortest a string field is ever truncated to, in the structured and slim forms. */
+const MIN_STRING_CHARS = 200;
+const MIN_SLIM_STRING_CHARS = 400;
+
 /** Pretty-print for storage; falls back to a string form on error. */
 export function safeStringify(value: unknown): string {
   try {
-    return JSON.stringify(value, null, 2);
+    return JSON.stringify(value, null, INDENT);
   } catch {
     return String(value);
   }
@@ -64,39 +70,52 @@ function truncateStrings(value: unknown, perStringMax: number): unknown {
 }
 
 /**
- * A LOWER BOUND on the serialized length, computed by walking the value instead
- * of building the string. Stops once `stopAfter` is passed.
+ * A LOWER BOUND on the pretty-printed length, computed by walking the value
+ * instead of building the string. Stops once `stopAfter` is passed.
  *
- * It deliberately undercounts — no indentation, no escapes, one char for every
- * primitive — so exceeding the budget is never a false positive. A payload that
- * would have fit therefore still takes the exact path it took before, and is
- * stored byte for byte as it was.
+ * It deliberately undercounts -- no escapes, one char for every primitive -- so
+ * exceeding the budget is never a false positive. It DOES count the newline and
+ * indentation each nested element costs: without that, many tiny deeply nested
+ * containers look small here and then pretty-print to many times the budget.
+ *
+ * `stringCap` counts each string as if already truncated to that length, which
+ * answers "can truncating strings ever make this fit?" before any copy is made.
+ * Credential-named keys count as one char, so the bound also holds for the
+ * redacted form and the walk can run on the raw payload.
  */
-function approxLength(value: unknown, stopAfter = Infinity): number {
+function approxLength(value: unknown, stopAfter = Infinity, stringCap = Infinity): number {
   let n = 0;
-  const walk = (v: unknown): boolean => {
+  const walk = (v: unknown, depth: number): boolean => {
     if (n > stopAfter) return true;
     if (typeof v === "string") {
-      n += v.length + 2; // quotes; any escaping only adds
+      n += Math.min(v.length, stringCap) + 2; // quotes; any escaping only adds
       return n > stopAfter;
     }
+    const child = 1 + INDENT * (depth + 1); // newline + indentation per element
     if (Array.isArray(v)) {
       n += 2;
-      for (const x of v) if (walk(x)) return true;
+      for (const x of v) {
+        n += child;
+        if (walk(x, depth + 1)) return true;
+      }
       return n > stopAfter;
     }
     if (v !== null && typeof v === "object") {
       n += 2;
-      for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-        n += k.length + 3; // "key":
-        if (walk(x)) return true;
+      // for..in, not Object.entries: no array of pairs is built, so an early
+      // stop on an object with a huge number of keys really is early.
+      for (const k in v) {
+        if (!Object.hasOwn(v, k)) continue;
+        n += child + k.length + 3; // "key":
+        if (REDACT_KEYS.has(k.toLowerCase())) n += 1;
+        else if (walk((v as Record<string, unknown>)[k], depth + 1)) return true;
       }
       return n > stopAfter;
     }
     n += 1; // number / boolean / null / undefined, all at least one char
     return n > stopAfter;
   };
-  walk(value);
+  walk(value, 0);
   return n;
 }
 
@@ -113,29 +132,34 @@ function approxLength(value: unknown, stopAfter = Infinity): number {
  * stage, so the waste scaled with stage count.
  */
 export function serializeForLog(value: unknown, maxChars: number): string {
-  const redacted = redactSensitive(value);
-  if (maxChars <= 0) return safeStringify(redacted);
+  if (maxChars <= 0) return safeStringify(redactSensitive(value));
 
-  if (approxLength(redacted, maxChars) <= maxChars) {
-    // Only now is building it worth the memory: it almost certainly fits, and
-    // the length check below still guards the estimate's blind spots
-    // (indentation, escapes).
-    const full = safeStringify(redacted);
-    if (full.length <= maxChars) return full;
-  }
+  // Feasibility FIRST, on the raw payload and with an early stop: if it cannot
+  // fit even with every string cut to the minimum, its size comes from the
+  // number of fields and no amount of copying will help. Deciding that here is
+  // what keeps a body of millions of tiny containers from costing several deep
+  // copies and pretty-prints (seconds of blocked event loop) just to be dropped.
+  if (approxLength(value, maxChars, MIN_STRING_CHARS) <= maxChars) {
+    const redacted = redactSensitive(value);
+    if (approxLength(redacted, maxChars) <= maxChars) {
+      // It almost certainly fits; the length check still guards the estimate's
+      // blind spot (escapes).
+      const full = safeStringify(redacted);
+      if (full.length <= maxChars) return full;
+    }
 
-  let prevLen = Infinity;
-  for (
-    let perString = Math.max(2000, Math.floor(maxChars / 4));
-    perString >= 200;
-    perString = Math.floor(perString / 2)
-  ) {
-    const clamped = safeStringify(truncateStrings(redacted, perString));
-    if (clamped.length <= maxChars) return clamped;
-    // Size comes from many fields, not long strings — shrinking has plateaued,
-    // so stop wasting deep-copy passes and fall through to the slim form.
-    if (clamped.length >= prevLen) break;
-    prevLen = clamped.length;
+    let prevLen = Infinity;
+    for (
+      let perString = Math.max(2000, Math.floor(maxChars / 4));
+      perString >= MIN_STRING_CHARS;
+      perString = Math.floor(perString / 2)
+    ) {
+      const clamped = safeStringify(truncateStrings(redacted, perString));
+      if (clamped.length <= maxChars) return clamped;
+      // Shrinking has plateaued: stop wasting deep-copy passes.
+      if (clamped.length >= prevLen) break;
+      prevLen = clamped.length;
+    }
   }
 
   // Still too large: the bulk is the conversation itself. Keep every small
@@ -145,16 +169,20 @@ export function serializeForLog(value: unknown, maxChars: number): string {
   // The reported original size is the walked lower bound rather than an exact
   // character count: knowing it exactly would mean building the very string this
   // function exists to avoid. It is named so nobody reads it as exact.
-  const approxChars = approxLength(redacted);
+  const approxChars = approxLength(value);
 
-  if (redacted && typeof redacted === "object" && !Array.isArray(redacted)) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
     const BULKY = new Set(["messages", "input", "content", "choices", "tools"]);
     const slim: Record<string, unknown> = { _truncated: true, _approxOriginalChars: approxChars };
-    for (const [k, v] of Object.entries(redacted as Record<string, unknown>)) {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       slim[k] = BULKY.has(k) && Array.isArray(v) ? `[${v.length} item(s) omitted; ~${approxChars} chars total]` : v;
     }
-    const clamped = safeStringify(truncateStrings(slim, Math.max(400, Math.floor(maxChars / 8))));
-    if (clamped.length <= maxChars) return clamped;
+    const perString = Math.max(MIN_SLIM_STRING_CHARS, Math.floor(maxChars / 8));
+    // Same feasibility rule: the remaining fields are only copied when they can fit.
+    if (approxLength(slim, maxChars, perString) <= maxChars) {
+      const clamped = safeStringify(truncateStrings(redactSensitive(slim), perString));
+      if (clamped.length <= maxChars) return clamped;
+    }
   }
 
   const envelope = safeStringify({

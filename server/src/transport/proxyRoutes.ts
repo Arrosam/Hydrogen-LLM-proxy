@@ -18,9 +18,10 @@ import { proxyKey, proxyLabel } from "../core/upstream/egress/types";
 
 const HOSTNAME = /^[a-zA-Z0-9._-]+$/;
 
+const SchemeSchema = z.enum(["http", "https"]);
 const ProxyCreate = z.object({
   name: z.string().min(1).max(120),
-  scheme: z.enum(["http", "https"]).default("http"),
+  scheme: SchemeSchema.default("http"),
   host: z
     .string()
     .min(1)
@@ -32,7 +33,9 @@ const ProxyCreate = z.object({
   enabled: z.boolean().optional(),
 });
 
-const ProxyUpdate = ProxyCreate.partial();
+// The create-time default must not ride along: zod 4 applies a default inside
+// an optional field, so an update that omits `scheme` would reset it to http.
+const ProxyUpdate = ProxyCreate.extend({ scheme: SchemeSchema }).partial();
 
 const ProxyTest = z.object({
   /** Test a saved proxy... */

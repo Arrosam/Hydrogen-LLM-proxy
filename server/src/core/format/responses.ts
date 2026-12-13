@@ -1,24 +1,27 @@
 import { providerErrorEvent } from "../upstream/providerError";
-import { Request, type RenderTarget } from "../ir/request";
+import type { RenderTarget } from "../ir/request";
 import { parseToolArguments } from "../ir/toolArguments";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   normalizeMessages,
   stripStaleReasoning,
   textOf,
+  toolArgumentsText,
   type ContentPart,
   type ServerToolResultPart,
   type FileSource,
+  type ImagePart,
   type Message,
+  type TextPart,
   type Tool,
-  type ToolChoice,
 } from "../ir/content";
-import type { GenerationParams, ResponseFormat, ThinkingLevel } from "../ir/params";
+import { asEffortLevel, type GenerationParams, type ResponseFormat, type ThinkingLevel } from "../ir/params";
 import { ThinkingPolicy } from "../ir/thinking";
-import { parseSSE, safeParseJson, type StreamContext, type StreamEvent } from "../ir/stream";
+import { frameData, parseSSE, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
+  assertOwnFileId,
   assertToolFamily,
   boolOrUndef,
   capMaxTokens,
@@ -26,18 +29,21 @@ import {
   imageUrlOf,
   num,
   numOrUndef,
+  OPENAI_RESPONSES_USAGE_KEYS,
   openAiCachedTokens,
   parseDataUrl,
+  parseOpenAiToolChoice,
+  parseOpenAiUsage,
+  renderOpenAiUsage,
+  renderToolList,
   safeJsonParse,
   strOrUndef,
+  writeOpenAiToolChoice,
 } from "./wire";
-import { FormatConversionError } from "./errors";
 import type { Usage } from "../ir/usage";
 import { decodeReasoning, encodeReasoning, encodeRedacted } from "./reasoningBridge";
 import { registerFormat } from "./registry";
-import type { SendTarget, Transport } from "../upstream/transport";
-import type { RelayResult, SendResult } from "../upstream/outcome";
-import { relayStream, sendBuffered } from "../upstream/roundtrip";
+import { WireRequest } from "./base";
 
 /**
  * OpenAI Responses API (/v1/responses), both directions: clients (Codex CLI,
@@ -116,12 +122,7 @@ function inputFileRef(source: FileSource): Record<string, unknown> {
     case "url":
       return { file_url: source.url };
     case "file_id":
-      if (source.family !== "openai_responses") {
-        throw new FormatConversionError(
-          `cannot send a ${source.family} file_id ("${source.id}") to an OpenAI Responses provider: ` +
-            `a file id only resolves in the API that issued it`,
-        );
-      }
+      assertOwnFileId(source, "openai_responses", "OpenAI Responses");
       return { file_id: source.id };
   }
 }
@@ -130,6 +131,19 @@ function inputFileRef(source: FileSource): Record<string, unknown> {
 function outputText(output: unknown): string {
   if (typeof output === "string") return output;
   return textOf(contentToParts(output));
+}
+
+/**
+ * Canonical content of a `function_call_output`.
+ *
+ * This wire allows images inside a tool result (`input_image`), so dropping all
+ * but the text lost screenshots a client sent back with a tool call. Files stay
+ * out of the canonical tool-result shape (it carries text and images only); the
+ * renderer re-attaches result images separately for text-only wires.
+ */
+function outputParts(output: unknown): Array<TextPart | ImagePart> {
+  const kept = contentToParts(output).filter((p): p is TextPart | ImagePart => p.type === "text" || p.type === "image");
+  return kept.length ? kept : [{ type: "text", text: outputText(output) }];
 }
 
 // --- tools ---------------------------------------------------------------
@@ -157,32 +171,8 @@ function parseTools(raw: unknown): Tool[] | undefined {
   return tools.length ? tools : undefined;
 }
 
-function parseToolChoice(raw: unknown): ToolChoice | undefined {
-  if (raw == null) return undefined;
-  if (raw === "auto") return { type: "auto" };
-  if (raw === "none") return { type: "none" };
-  if (raw === "required") return { type: "required" };
-  if (typeof raw === "object") {
-    const c = raw as Record<string, unknown>;
-    if (c.type === "function" && c.name) return { type: "tool", name: String(c.name) };
-    return { type: "raw", family: "openai_responses", value: c };
-  }
-  return undefined;
-}
-
-function toolChoiceToResponses(choice: ToolChoice): unknown {
-  switch (choice.type) {
-    case "auto":
-      return "auto";
-    case "none":
-      return "none";
-    case "required":
-      return "required";
-    case "tool":
-      return { type: "function", name: choice.name };
-    case "raw":
-      return choice.value;
-  }
+function responsesToolChoiceName(choice: Record<string, unknown>): string | undefined {
+  return choice.type === "function" && choice.name ? String(choice.name) : undefined;
 }
 
 // --- response_format (text.format) ---------------------------------------
@@ -218,17 +208,7 @@ function parseThinking(raw: unknown): ThinkingLevel | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const effort = (raw as Record<string, unknown>).effort;
   if (effort === "none" || effort === "disabled") return "disabled";
-  if (
-    effort === "minimal" ||
-    effort === "low" ||
-    effort === "medium" ||
-    effort === "high" ||
-    effort === "xhigh" ||
-    effort === "max"
-  ) {
-    return effort;
-  }
-  return undefined;
+  return asEffortLevel(effort);
 }
 
 /** Every key this format models itself — parsed above, or emitted by `render`. */
@@ -311,7 +291,7 @@ function reasoningItemText(item: Record<string, unknown>): string {
 
 // --- request subclass ----------------------------------------------------
 
-export class OpenAIResponsesRequest extends Request {
+export class OpenAIResponsesRequest extends WireRequest {
   readonly family = "openai_responses" as const;
 
   static parse(body: Record<string, unknown>): OpenAIResponsesRequest {
@@ -337,9 +317,17 @@ export class OpenAIResponsesRequest extends Request {
             messages.push({ role: role === "assistant" ? "assistant" : "user", content: parts });
           }
         } else if (type === "function_call") {
+          const parsed = safeJsonParse(item.arguments);
           messages.push({
             role: "assistant",
-            content: [{ type: "tool_use", id: String(item.call_id ?? genId("call")), name: String(item.name ?? ""), input: safeJsonParse(item.arguments) }],
+            content: [{
+              type: "tool_use",
+              id: String(item.call_id ?? genId("call")),
+              name: String(item.name ?? ""),
+              input: parsed,
+              // Keep the exact bytes only when re-serialization would differ.
+              ...(typeof item.arguments === "string" && item.arguments !== JSON.stringify(parsed) ? { argumentsText: item.arguments, argumentsOrigin: "openai_responses" as const } : {}),
+            }],
           });
         } else if (type === "web_search_call") {
           const p = parseSearchCall(item);
@@ -347,7 +335,7 @@ export class OpenAIResponsesRequest extends Request {
         } else if (type === "function_call_output") {
           messages.push({
             role: "user",
-            content: [{ type: "tool_result", toolUseId: String(item.call_id ?? ""), content: [{ type: "text", text: outputText(item.output) }] }],
+            content: [{ type: "tool_result", toolUseId: String(item.call_id ?? ""), content: outputParts(item.output) }],
           });
         } else if (type === "reasoning") {
           // Replayed thinking is parsed, NOT dropped: what may be resent is the
@@ -392,7 +380,7 @@ export class OpenAIResponsesRequest extends Request {
       // stripStaleReasoning in the renderers that call it).
       messages: normalizeMessages(messages),
       tools: parseTools(body.tools),
-      toolChoice: parseToolChoice(body.tool_choice),
+      toolChoice: parseOpenAiToolChoice(body.tool_choice, "openai_responses", responsesToolChoiceName),
       params: parseParams(body),
       stream: Boolean(body.stream),
     });
@@ -426,7 +414,7 @@ export class OpenAIResponsesRequest extends Request {
         } else if (p.type === "tool_use") {
           flushParts();
           input.push(p.serverTool ? renderSearchCall({ type: "server_tool_result", family: "openai_responses", id: p.id, name: p.name, input: p.input, blockType: "web_search_call", content: [], notExecuted: true })
-            : { type: "function_call", call_id: p.id, name: p.name, arguments: JSON.stringify(p.input ?? {}) });
+            : { type: "function_call", call_id: p.id, name: p.name, arguments: toolArgumentsText(p, "openai_responses") });
         } else if (p.type === "tool_result") {
           flushParts();
           input.push({ type: "function_call_output", call_id: p.toolUseId, output: textOf(p.content) });
@@ -467,13 +455,11 @@ export class OpenAIResponsesRequest extends Request {
     // Provider-side storage is disabled; Hydrogen manages ingress state locally.
     const out: Record<string, unknown> = { model: target.upstreamModel, input, store: false };
     if (this.system) out.instructions = this.system;
-    if (this.tools) {
-      const rendered = this.tools
-        .filter((t) => !t.raw || t.raw.family === "openai_responses")
-        .map((t) => (t.raw ? t.raw.value : { type: "function", name: t.name, description: t.description, parameters: t.parameters, ...(t.strict != null ? { strict: t.strict } : {}) }));
-      if (rendered.length) out.tools = rendered;
-    }
-    if (this.toolChoice) out.tool_choice = toolChoiceToResponses(this.toolChoice);
+    renderToolList(out, this.tools, this.family, (t) => ({
+      type: "function", name: t.name, description: t.description, parameters: t.parameters,
+      ...(t.strict != null ? { strict: t.strict } : {}),
+    }));
+    if (this.toolChoice) out.tool_choice = writeOpenAiToolChoice(this.toolChoice, (name) => ({ type: "function", name }));
     if (p.responsesReasoning) out.reasoning = { ...p.responsesReasoning };
     if (p.responsesText) out.text = { ...p.responsesText };
     if (p.thinking) {
@@ -496,19 +482,6 @@ export class OpenAIResponsesRequest extends Request {
     if (this.stream) out.stream = true;
     applyNonCanonical(out, p, this.family);
     return out;
-  }
-
-  /** Rebuild any canonical Request as an OpenAI Responses request. */
-  static construct(base: Request): OpenAIResponsesRequest {
-    return new OpenAIResponsesRequest(base.data());
-  }
-
-  send(transport: Transport, target: SendTarget): Promise<SendResult> {
-    return sendBuffered(this, transport, target);
-  }
-
-  relay(transport: Transport, target: SendTarget): Promise<RelayResult> {
-    return relayStream(this, transport, target);
   }
 }
 
@@ -551,10 +524,6 @@ export class OpenAIResponsesResponse extends Response {
     }
 
     const usage = (body.usage ?? {}) as Record<string, unknown>;
-    const promptTokens = numOrUndef(usage.input_tokens) ?? 0;
-    const completionTokens = numOrUndef(usage.output_tokens) ?? 0;
-    const cachedInputTokens = openAiCachedTokens(usage);
-    const reasoningTokens = numOrUndef(((usage.output_tokens_details ?? {}) as Record<string, unknown>).reasoning_tokens);
     // This wire has no "paused" status: a turn that asks to be continued is
     // `incomplete` with its own reason, and only that reason distinguishes it
     // from a token-limit stop.
@@ -567,11 +536,7 @@ export class OpenAIResponsesResponse extends Response {
       created: numOrUndef(body.created_at) ?? 0,
       content,
       stopReason: paused ? "pause_turn" : incomplete && incompleteReason === "content_filter" ? "content_filter" : incomplete ? "length" : sawToolCall ? "tool_use" : "stop",
-      usage: {
-        promptTokens, completionTokens, totalTokens: numOrUndef(usage.total_tokens) ?? promptTokens + completionTokens,
-        ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
-        ...(reasoningTokens != null ? { reasoningTokens } : {}),
-      },
+      usage: parseOpenAiUsage(usage, OPENAI_RESPONSES_USAGE_KEYS),
     });
   }
 
@@ -619,7 +584,7 @@ export class OpenAIResponsesResponse extends Response {
     for (const p of this.content) {
       if (p.type === "tool_use") {
         output.push(p.serverTool ? renderSearchCall({ type: "server_tool_result", family: "openai_responses", id: p.id, name: p.name, input: p.input, blockType: "web_search_call", content: [], notExecuted: true })
-          : { type: "function_call", id: genId("fc"), call_id: p.id, name: p.name, arguments: JSON.stringify(p.input ?? {}), status: "completed" });
+          : { type: "function_call", id: genId("fc"), call_id: p.id, name: p.name, arguments: toolArgumentsText(p, "openai_responses"), status: "completed" });
       }
     }
 
@@ -640,11 +605,7 @@ export class OpenAIResponsesResponse extends Response {
       incomplete_details: paused ? { reason: "pause_turn" } : incomplete ? { reason: this.stopReason === "content_filter" ? "content_filter" : "max_output_tokens" } : null,
       model,
       output,
-      usage: {
-        input_tokens: this.usage.promptTokens, output_tokens: this.usage.completionTokens, total_tokens: this.usage.totalTokens,
-        ...(this.usage.cachedInputTokens != null ? { input_tokens_details: { cached_tokens: this.usage.cachedInputTokens } } : {}),
-        ...(this.usage.reasoningTokens != null ? { output_tokens_details: { reasoning_tokens: this.usage.reasoningTokens } } : {}),
-      },
+      usage: renderOpenAiUsage(this.usage, OPENAI_RESPONSES_USAGE_KEYS),
     };
   }
 
@@ -726,7 +687,7 @@ export class OpenAIResponsesResponse extends Response {
         if (index == null) {
           index = nextToolIndex++;
           toolIndexByItem.set(itemId, index);
-          yield { type: "tool_start", index, id: String(item.call_id ?? item.id ?? genId("call")), name: String(item.name ?? "") };
+          yield { type: "tool_start", index, id: String(item.call_id ?? item.id ?? genId("call")), name: String(item.name ?? ""), family: "openai_responses" };
         }
         const args = typeof item.arguments === "string" ? item.arguments : "";
         const previous = toolArguments.get(index) ?? "";
@@ -739,7 +700,8 @@ export class OpenAIResponsesResponse extends Response {
     }
 
     for await (const frame of parseSSE(readable)) {
-      const data = safeParseJson(frame.data);
+      if (frame.data.trim() === "[DONE]") break;
+      const data = frameData(frame);
       if (!data) continue;
       const type = frame.event ?? String(data.type ?? "");
       if (type === "error" || data.error != null) {
@@ -794,7 +756,7 @@ export class OpenAIResponsesResponse extends Response {
             sawToolCall = true;
             const index = nextToolIndex++;
             toolIndexByItem.set(String(item.id ?? item.call_id ?? index), index);
-            yield { type: "tool_start", index, id: String(item.call_id ?? item.id ?? genId("call")), name: String(item.name ?? "") };
+            yield { type: "tool_start", index, id: String(item.call_id ?? item.id ?? genId("call")), name: String(item.name ?? ""), family: "openai_responses" };
           }
           break;
         }
@@ -831,6 +793,15 @@ export class OpenAIResponsesResponse extends Response {
           // stop and stays a normal finish.
           if (type === "response.failed") {
             yield providerErrorEvent(r.error ?? { message: "Upstream response failed" }, usage);
+            return;
+          }
+          // A terminal lifecycle event can still carry a status that is not an
+          // answer. The non-streaming path already rejects failed/cancelled/
+          // queued/in_progress bodies (roundtrip.ts), so the streamed path must
+          // not deliver one as a normal completed turn.
+          const lifecycle = String(r.status ?? "");
+          if (lifecycle === "failed" || lifecycle === "cancelled" || lifecycle === "queued" || lifecycle === "in_progress") {
+            yield providerErrorEvent(r.error ?? { message: `Upstream response did not complete (status "${lifecycle}")` }, usage);
             return;
           }
           if (!started) {
@@ -1065,12 +1036,7 @@ export class OpenAIResponsesResponse extends Response {
           serverInputs.clear();
           const paused = ev.stopReason === "pause_turn";
           const incomplete = ev.stopReason === "length" || ev.stopReason === "content_filter";
-          const usage = ev.usage
-            ? { input_tokens: ev.usage.promptTokens, output_tokens: ev.usage.completionTokens, total_tokens: ev.usage.totalTokens,
-                ...(ev.usage.cachedInputTokens != null ? { input_tokens_details: { cached_tokens: ev.usage.cachedInputTokens } } : {}),
-                ...(ev.usage.reasoningTokens != null ? { output_tokens_details: { reasoning_tokens: ev.usage.reasoningTokens } } : {}),
-              }
-            : undefined;
+          const usage = ev.usage ? renderOpenAiUsage(ev.usage, OPENAI_RESPONSES_USAGE_KEYS) : undefined;
           yield frame(paused || incomplete ? "response.incomplete" : "response.completed", {
             response: response(paused || incomplete ? "incomplete" : "completed", {
               output,

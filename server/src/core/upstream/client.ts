@@ -1,7 +1,7 @@
 import { readBoundedBody, MAX_ERROR_BODY_BYTES, MAX_JSON_BODY_BYTES } from "./body";
 import { Agent, request, type Dispatcher } from "undici";
 import type { LookupAddress, LookupOptions } from "node:dns";
-import type { Readable } from "node:stream";
+import { pipeline, Transform, type Readable } from "node:stream";
 import type { SsrfGuard, ResolvedAddress } from "./ssrf";
 import type { Transport, TransportJsonResult, TransportOptions, TransportStreamResult } from "./transport";
 import type { EgressProxyPool } from "./egress/pool";
@@ -12,6 +12,33 @@ import { UpstreamUrlError } from "./ssrf";
  * URLs arrive in request bodies (the file pre-pass), so a hostile client
  * could otherwise grow it without end. Insertion-order eviction is fine. */
 const MAX_PINNED_HOSTS = 512;
+
+/**
+ * Ceilings on ONE streamed upstream response. The idle timeout alone lets an
+ * upstream that keeps trickling bytes hold a request, and everything that
+ * accumulates its output, open without end. Generous enough that no real
+ * completion or synthesized audio reaches either.
+ */
+export const MAX_STREAM_BODY_BYTES = 128 * 1024 * 1024;
+export const MAX_STREAM_DURATION_MS = 2 * 60 * 60 * 1000;
+export const STREAM_TOO_LARGE = "Upstream stream exceeds the 128 MiB limit";
+export const STREAM_TOO_LONG = "Upstream stream exceeds the 2 hour limit";
+
+/** Pass a streamed body through, failing it once it outgrows either ceiling. */
+export function boundedStream(body: Readable, maxBytes = MAX_STREAM_BODY_BYTES, maxMs = MAX_STREAM_DURATION_MS): Readable {
+  let bytes = 0;
+  const guard = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      bytes += chunk.length;
+      done(bytes > maxBytes ? new Error(STREAM_TOO_LARGE) : null, chunk);
+    },
+  });
+  const deadline = setTimeout(() => guard.destroy(new Error(STREAM_TOO_LONG)), maxMs);
+  deadline.unref();
+  // pipeline tears the upstream socket down with the guard, in both directions.
+  pipeline(body, guard, () => clearTimeout(deadline));
+  return guard;
+}
 
 /**
  * The concrete HTTP transport. Implements the {@link Transport} port used by
@@ -193,7 +220,7 @@ export class UpstreamClient implements Transport {
       headersTimeout: opts.timeoutMs,
       bodyTimeout: opts.timeoutMs,
     });
-    return { status: res.statusCode, headers: res.headers, body: res.body as unknown as Readable };
+    return { status: res.statusCode, headers: res.headers, body: boundedStream(res.body as unknown as Readable) };
   }
 
   /** POST a pre-serialized body verbatim (e.g. a multipart form the caller

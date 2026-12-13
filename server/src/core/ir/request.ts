@@ -46,10 +46,11 @@ export interface RenderTarget {
 
 /**
  * Base class for a request in canonical form. The whole proxy pipeline operates
- * on this shape; the three format subclasses ({@link OpenAIRequest},
- * {@link AnthropicRequest}, {@link ResponsesRequest}) add `static parse` (wire ->
- * canonical) and `render` (canonical -> their wire). A ModelService/MicroAgent
- * chooses the egress subclass at send time from the resolved provider.
+ * on this shape; the three wire adapters ({@link OpenAICompletionRequest},
+ * {@link AnthropicRequest}, {@link OpenAIResponsesRequest}) add `static parse`
+ * (wire -> canonical) and `render` (canonical -> their wire), and share the
+ * outbound steps through `WireRequest`. A ModelService/MicroAgent chooses the
+ * egress adapter at send time from the resolved provider.
  */
 export abstract class Request implements RequestData {
   requestedService: string;

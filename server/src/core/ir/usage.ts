@@ -25,6 +25,8 @@
 export interface Usage {
   /** Only partial upstream accounting was available (e.g. interrupted stream). */
   incomplete?: boolean;
+  /** A missing counter was filled in from the observed text (ir/usageEstimate.ts). */
+  estimated?: boolean;
   /** EVERY input token read, cache hits and cache writes included. */
   promptTokens: number;
   completionTokens: number;
@@ -79,6 +81,7 @@ export function addUsage(a: Usage, b: Usage): Usage {
     completionTokens: a.completionTokens + b.completionTokens,
     totalTokens: a.totalTokens + b.totalTokens,
     ...(a.incomplete || b.incomplete ? { incomplete: true } : {}),
+    ...(a.estimated || b.estimated ? { estimated: true } : {}),
     ...(cachedInputTokens != null ? { cachedInputTokens } : {}),
     ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
     ...(reasoningTokens != null ? { reasoningTokens } : {}),

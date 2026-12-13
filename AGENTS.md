@@ -13,6 +13,18 @@
 - Future Hydrogen releases default to preview. Classify a specific release as stable only when the user explicitly designates it as stable; validation, version/tag names, merging to main, or authorization to publish/deploy alone do not imply stability. Follow the release channel policy in the workflow and preserve existing release classifications.
 - Verify with the actual package scripts: `npm run typecheck`, `npm test`, `npm run build`; run `npm audit` for dependency baseline changes. No `lint` script currently exists. See the workflow for scope and environment handling.
 
+## Coding principles
+- Page components: reuse existing elements and components whenever possible.
+- Use inheritance to manage similar but different methods or classes.
+- Use as little code as possible to achieve the target.
+- No repeated code blocks anywhere; if a block would repeat, extract it into a function.
+- No hard-coded numbers or strings in code; extract them and store them in a data class.
+
+## Testing principles
+- Write tests through a subagent with a separate context. Analyse the needed test cases with Boundary Value Analysis (BVA), Equivalence Partitioning (EP), Decision Tables and State Transition techniques.
+- For each component, write integration tests and system tests that prove the code works.
+- When writing code, start a subagent to write the tests in parallel. While coding, never look at the test code.
+
 ## Contracts and data
 - Hydrogen and Fishball are independent products with independent roadmaps, tests, acceptance and releases. Hydrogen is an operator-configured AI service provider with its own uses; Fishball is one application example, not a required client or dependency. Hydrogen is not bound to Fishball, and Fishball is not required to depend on Hydrogen. They may interoperate through general interfaces.
 - Only when a change affects an actually shared API contract, verify compatibility with affected consumers; do not require coordinated releases or joint acceptance. For relevant interface changes, specify compatibility, service/tool capabilities, trusted user identity, consent, failure/cancellation behavior, quotas and versions. API keys are not automatically end-user identities; model-supplied arguments cannot establish authorization.

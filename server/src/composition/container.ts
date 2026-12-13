@@ -71,6 +71,8 @@ export interface Container {
   catalog: Catalog;
   ssrf: SsrfGuard;
   transport: UpstreamClient;
+  /** For URLs that arrive in a request rather than from an admin-saved row. */
+  clientUrlTransport: UpstreamClient;
   validator: ServiceValidator;
   factory: ServiceFactory;
   requestLogger: RequestLogger;
@@ -131,11 +133,17 @@ export async function boot(options: { deferredStats?: boolean; reportStartup?: S
   const ssrf = new SsrfGuard({ allowPrivate: () => settings.allowPrivate(), allowlist: () => settings.allowlist() });
   const egressPool = new EgressProxyPool();
   const transport = new UpstreamClient(ssrf, egressPool);
+  // The operator's relaxations (ALLOW_PRIVATE_UPSTREAMS, the allowlist) describe
+  // where THEIR providers live. A URL a caller supplies must not inherit them, or
+  // "allow my local Ollama" would also mean "let any key holder fetch my LAN".
+  // A separate client, not a flag on the shared one: its DNS pins and sockets
+  // can then never be answered from an address the relaxed guard approved.
+  const clientUrlTransport = new UpstreamClient(new SsrfGuard({ allowPrivate: false, allowlist: () => [] }));
   const validator = new ServiceValidator(catalog, services);
   const activeRequests = new ActiveRequestRegistry();
   const factory = new ServiceFactory(
     services,
-    { catalog, transport, progress: activeRequests, simulatedStreamingTokenRate: () => settings.simulatedStreamingTokenRate(), promptCacheTtlMinutes: () => settings.promptCacheTtlMinutes(), serverToolNamePrefix: () => settings.serverToolNamePrefix() },
+    { catalog, transport, clientUrlTransport, progress: activeRequests, simulatedStreamingTokenRate: () => settings.simulatedStreamingTokenRate(), promptCacheTtlMinutes: () => settings.promptCacheTtlMinutes(), serverToolNamePrefix: () => settings.serverToolNamePrefix() },
     () => settings.logPayloadMaxChars(),
     new ImageDescriptionCache(imageCache, () => settings.imageCacheMaxBytes()),
     hostedTools,
@@ -148,7 +156,7 @@ export async function boot(options: { deferredStats?: boolean; reportStartup?: S
   return {
     config, sqlite, db,
     providers, proxies, egressPool, providerModels, models, mappings, services, hostedTools, responses, responsePruner, tokens, users, logs, settings, stats, statsCache, pruner, imageCache,
-    catalog, ssrf, transport, validator, factory, requestLogger, usageMeter, activeRequests, updates, requestGate,
+    catalog, ssrf, transport, clientUrlTransport, validator, factory, requestLogger, usageMeter, activeRequests, updates, requestGate,
   };
 }
 

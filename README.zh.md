@@ -413,7 +413,7 @@ Vite 开发服务器会将 `/admin/api`、`/v1` 和 `/healthz` 代理到运行�
 
 ```
 server/   Fastify + Drizzle (SQLite)
-  src/core/format/      OpenAI ⇄ canonical IR ⇄ Anthropic 翻译（含 SSE）
+  src/core/format/      OpenAI / Anthropic / Responses ⇄ 规范 IR（含 SSE）
   src/core/proxy/       请求编排
   src/execution/        步骤引擎、微代理运行时、验证器、OCR 缓存
   src/catalog/          模型、供应商、映射解析

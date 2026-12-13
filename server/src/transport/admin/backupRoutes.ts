@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { requireAdmin } from "../../auth/authorization";
 import { SESSION_COOKIE } from "../../auth/session";
@@ -50,8 +50,12 @@ export async function backupRoutes(app: FastifyInstance, c: Container): Promise<
     return { backup: pkg };
   });
 
-  app.post("/restore", { bodyLimit: RESTORE_BODY_LIMIT }, async (req, reply) => {
+  // The admin check is an onRequest hook, not a line in the handler: the raised
+  // body limit must only ever be reachable by an authenticated admin.
+  const restoreAdminOnly = async (req: FastifyRequest, reply: FastifyReply) => {
     if (!requireAdmin(req, reply, "restore a backup")) return reply;
+  };
+  app.post("/restore", { bodyLimit: RESTORE_BODY_LIMIT, onRequest: restoreAdminOnly }, async (req, reply) => {
     if (c.activeRequests.listActive().length) return reply.code(409).send({ error: "Wait for active requests to finish or cancel them before restoring a backup" });
     const parsed = parse(BackupRestore, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });

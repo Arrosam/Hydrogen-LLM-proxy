@@ -323,7 +323,7 @@ export const AgentTransitionSchema = z.object({
 
 export const AgentStageSchema = z.object({
   name: z.string().min(1).max(60),
-  serverToolPolicy: z.never({ invalid_type_error: "Configure serverToolPolicy in the referenced Model Service or its upstream steps; Micro Agent stages do not define this policy" }).optional(),
+  serverToolPolicy: z.never({ error: "Configure serverToolPolicy in the referenced Model Service or its upstream steps; Micro Agent stages do not define this policy" }).optional(),
   /** Name of a saved Model Service / Micro Agent for this stage. */
   service: z.string().min(1).optional(),
   /** Inline step chain (alternative to `service`). No service/steps = a router. */
@@ -373,7 +373,7 @@ export const AgentAsrSchema = z.object({
 
 export const AgentSchema = z.object({
   hostedTools: HostedToolOptionsSchema.optional(),
-  serverToolPolicy: z.never({ invalid_type_error: "Configure serverToolPolicy in each referenced Model Service or its upstream steps; Micro Agents do not define this policy" }).optional(),
+  serverToolPolicy: z.never({ error: "Configure serverToolPolicy in each referenced Model Service or its upstream steps; Micro Agents do not define this policy" }).optional(),
   // Accept the frontend's legacy "agent" discriminant as well as "micro_agent".
   kind: z.union([z.literal("micro_agent"), z.literal("agent")]),
   timeoutMs: z.number().int().min(1_000).max(7_200_000).default(60_000),

@@ -10,8 +10,16 @@
 services:
   hydrogen:
     ports:
-      # Loopback only: Caddy is now the sole way in from outside.
+      # Loopback only: Caddy is now the sole way in from outside. Compose MERGES
+      # port lists across files, so also set BIND_ADDR=127.0.0.1 in .env or the
+      # base file's 0.0.0.0 mapping stays published next to this one.
       - "127.0.0.1:${HOST_PORT:-8080}:8080"
+    environment:
+      # Caddy is exactly one trusted hop. Without this the server ignores
+      # X-Forwarded-*: every client shares Caddy's address (one login rate-limit
+      # bucket for the whole internet) and the session cookie loses Secure.
+      TRUST_PROXY: "1"
+      COOKIE_SECURE: "true"
 
   caddy:
     image: caddy:2-alpine

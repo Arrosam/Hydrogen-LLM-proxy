@@ -176,10 +176,10 @@ describe("saved session feature configuration", () => {
     ] }) });
     const first = await create({ stream }); expect(first.statusCode).toBe(200);
     const source = stream ? completedBody(first.payload) : first.json(); expect(source.status).toBe("incomplete"); expect(adapterCalls).toHaveLength(0);
-    changeTool(); prefix = "changed_"; services.delete(rootId); tools.delete(toolId);
+    changeTool(); prefix = "changed_"; services.update(rootId, { enabled: false });
     const continued = await create({ stream, previous_response_id: source.id, tools: [...declaration, { type: "web_fetch" }] });
     expect(continued.statusCode).toBe(200); const body = stream ? completedBody(continued.payload) : continued.json(); expect(body.status).toBe("completed");
-    expect(modelCalls.map(call => call.body.model)).toEqual(["first", "next"]); expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0].url).toBe("https://adapter.test/original");
+    expect(modelCalls.map(call => call.body.model)).toEqual(["first", "next"]); expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0].url).toBe("https://adapter.test/changed");
     const log = (proxyDeps.logger.record as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0];
     expect(log.attempts).toBe(2); expect(log.usage.totalTokens).toBe(2);
     const saved = repo.response(source.id, owner.token.id)!.history.flatMap(message => message.content);
@@ -269,7 +269,7 @@ describe("saved session feature configuration", () => {
     expect(call.hydrogenTool).toMatchObject({ execution: "started", claimedBy: expect.any(String) });
   });
 
-  it.each([false, true])("retains definitions, policy, prefix and executor after edits (stream=%s)", async stream => {
+  it.each([false, true])("retains definitions, policy and prefix after edits while calling the tool at its live url and headers (stream=%s)", async stream => {
     const originalTools = [...declaration, { type: "external_extra" }];
     services.update(rootId, { definition: serviceDef({ serverToolPolicy: { mode: "whitelist", names: [] },
       steps: [{ model: "m", provider: "p", overrides: { temperature: 0.1 }, serverToolPolicy: { mode: "blacklist", names: [] } }] }) });
@@ -282,7 +282,7 @@ describe("saved session feature configuration", () => {
     const old = await create({ previous_response_id: body.id, stream, tools: originalTools }); expect(old.statusCode).toBe(200);
     const after = stream ? completedBody(old.payload) : old.json();
     expect(after.hydrogen.session_id).toBe(body.hydrogen.session_id);
-    expect(adapterCalls.at(-1)).toMatchObject({ url: "https://adapter.test/original", headers: { authorization: "Bearer original-tool-secret" } });
+    expect(adapterCalls.at(-1)).toMatchObject({ url: "https://adapter.test/changed", headers: { authorization: "Bearer changed-tool-secret" } });
     expect(modelCalls[before].body).toMatchObject({ temperature: 0.1, model: "m" });
     expect((modelCalls[before].body.tools as unknown[])[0]).toMatchObject({ name: "provider_server_side_lookup" });
     const count = modelCalls.length;
@@ -291,20 +291,21 @@ describe("saved session feature configuration", () => {
     expect(fresh.payload).not.toContain("original-tool-secret");
   });
 
-  it("allows old sessions after service/tool disable and deletion while rejecting new sessions", async () => {
-    const first = (await create()).json();
+  it("continues old sessions without the revoked tool after service/tool disable and deletion while rejecting new sessions", async () => {
+    const first = (await create()).json(); expect(adapterCalls).toHaveLength(1);
     services.update(rootId, { enabled: false });
     const current = tools.materialize(tools.get(toolId)!); tools.update(toolId, { ...current, enabled: false });
     const disabled = await create({ previous_response_id: first.id }); expect(disabled.statusCode).toBe(200);
+    expect(adapterCalls).toHaveLength(1);
     expect((await create()).statusCode).toBe(404);
     services.delete(rootId); tools.delete(toolId);
     const removed = await create({ previous_response_id: disabled.json().id }); expect(removed.statusCode).toBe(200);
-    expect(adapterCalls).toHaveLength(3);
+    expect(adapterCalls).toHaveLength(1);
     expect(repo.response(removed.json().id, owner.token.id)?.serviceId).toBeNull();
     expect((await create()).statusCode).toBe(404);
   });
 
-  it("keeps a conversation snapshot after store:false and response deletion", async () => {
+  it("keeps a conversation snapshot after store:false and response deletion, with live tool url and revocation", async () => {
     const conversation = (await app.inject({ method: "POST", url: "/v1/conversations", headers: headers(), payload: {} })).json();
     const first = await create({ store: false, conversation: conversation.id }); expect(first.statusCode).toBe(200);
     expect(repo.response(first.json().id, owner.token.id)).toBeUndefined();
@@ -313,7 +314,7 @@ describe("saved session feature configuration", () => {
     await app.inject({ method: "DELETE", url: `/v1/responses/${next.json().id}`, headers: headers() });
     services.delete(rootId); tools.delete(toolId);
     expect((await create({ conversation: conversation.id })).statusCode).toBe(200);
-    expect(adapterCalls.map(call => call.url)).toEqual(Array(3).fill("https://adapter.test/original"));
+    expect(adapterCalls.map(call => call.url)).toEqual(["https://adapter.test/original", "https://adapter.test/changed"]);
     const history = await app.inject({ url: `/v1/conversations/${conversation.id}/items`, headers: headers() });
     expect(history.payload).not.toContain("hydrogenTool"); expect(history.payload).not.toContain("service_snapshot_secret");
   });
@@ -327,7 +328,10 @@ describe("saved session feature configuration", () => {
     expect(reopened.responseSnapshot(second.id, owner.token.id)?.services[0].tools[0]).toMatchObject({ id: toolId, headers: { Authorization: "Bearer original-tool-secret" } });
     repo.deleteResponse(first.id, owner.token.id);
     services.delete(rootId); tools.delete(toolId);
-    expect((await create({ previous_response_id: second.id })).statusCode).toBe(200);
+    const calls = adapterCalls.length; expect(calls).toBe(2);
+    const third = await create({ previous_response_id: second.id }); expect(third.statusCode).toBe(200);
+    expect(adapterCalls).toHaveLength(calls);
+    expect(reopened.responseSnapshot(third.json().id, owner.token.id)).toEqual(reopened.responseSnapshot(second.id, owner.token.id));
     expect((await app.inject({ url: `/v1/responses/${second.id}`, headers: headers() })).payload).not.toContain("hydrogenTool");
     const stranger = tokens.create({ name: "stranger" });
     expect(() => reopened.responseSnapshot(second.id, stranger.token.id)).toThrow("not found");
@@ -343,8 +347,10 @@ describe("saved session feature configuration", () => {
     const snapshot = repo.responseSnapshot(first.json().id, owner.token.id)!;
     expect(snapshot.services.map(node => node.name).sort()).toEqual(["asr", "leaf", "nested", "svc"]);
     services.update(leaf.id, { definition: serviceDef({ serverToolPolicy: { mode: "whitelist", names: [] } }), enabled: false });
-    services.delete(nested.id); services.delete(asr.id); tools.delete(toolId); prefix = "changed_";
+    services.delete(nested.id); services.delete(asr.id); prefix = "changed_";
+    const adapterBefore = adapterCalls.length, modelBefore = modelCalls.length;
     const next = await create({ previous_response_id: first.json().id }); expect(next.statusCode).toBe(200);
+    expect(adapterCalls).toHaveLength(adapterBefore + 1); expect(modelCalls).toHaveLength(modelBefore + 2);
     expect(adapterCalls.at(-1)?.url).toBe("https://adapter.test/original");
     expect(modelCalls.at(-2)?.body.tools).toMatchObject([{ name: "provider_server_side_lookup" }]);
     expect(factory.fromSnapshot(snapshot).executor).toBeDefined();
@@ -361,11 +367,11 @@ describe("saved session feature configuration", () => {
     const firstBody = stream ? native(first.payload) : first.json(); expect(firstBody.stop_reason).toBe("pause_turn");
     const pending = firstBody.content.find((block: { type: string }) => block.type === "server_tool_use");
     expect(pending.name).toBe("web_search"); expect(adapterCalls).toHaveLength(0);
-    prefix = "changed_"; changeTool(); services.delete(rootId); tools.delete(toolId);
+    prefix = "changed_"; changeTool(); services.update(rootId, { enabled: false });
     const second = await request({ hydrogen: { previous_response_id: firstBody.hydrogen.response_id }, tools: [], messages: [{ role: "user", content: "continue" }] });
     expect(second.statusCode).toBe(200);
     const secondBody = stream ? native(second.payload) : second.json(); expect(secondBody.stop_reason).toBe("end_turn");
-    expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0].url).toBe("https://adapter.test/original");
+    expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0].url).toBe("https://adapter.test/changed");
     const calls = (modelCalls.at(-1)?.body.messages as Array<{ content: Array<Record<string, unknown>> }>).flatMap(message => message.content);
     expect(calls.some(block => block.type === "tool_result" && block.tool_use_id === pending.id)).toBe(true);
     expect(secondBody.content).toContainEqual(expect.objectContaining({ type: "web_search_result", tool_use_id: pending.id,
@@ -388,7 +394,7 @@ describe("saved session feature configuration", () => {
     const firstBody = stream ? completedBody(first.payload) : first.json(); expect(firstBody.status).toBe("incomplete");
     const pending = firstBody.output.find((item: { type: string }) => item.type === "web_search_call");
     expect(pending.status).toBe("in_progress"); expect(adapterCalls).toHaveLength(0);
-    prefix = "changed_"; changeTool(); services.delete(rootId); tools.delete(toolId);
+    prefix = "changed_"; changeTool(); services.update(rootId, { enabled: false });
     const second = await create({ previous_response_id: firstBody.id, tools: [], input: "continue", stream }); expect(second.statusCode).toBe(200);
     const secondBody = stream ? completedBody(second.payload) : second.json(); expect(secondBody.status).toBe("completed");
     const searches = secondBody.output.filter((item: { type: string }) => item.type === "web_search_call");
@@ -396,7 +402,7 @@ describe("saved session feature configuration", () => {
     expect(searches[0]).toMatchObject({ id: pending.id, status: "completed", action: { sources: [{ title: "Synthetic result", url: "https://result.test/" }] } });
     expect(secondBody.output.some((item: { type: string; content?: Array<{ text?: string }> }) => item.type === "message" && item.content?.some(part => part.text === "answer"))).toBe(true);
     expect(secondBody.output.some((item: { type: string }) => item.type === "function_call")).toBe(false);
-    expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0].url).toBe("https://adapter.test/original");
+    expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0].url).toBe("https://adapter.test/changed");
     expect(modelCalls).toHaveLength(2);
     expect((modelCalls.at(-1)!.body.input as Array<Record<string, unknown>>).some(item => item.type === "function_call_output" && item.call_id === pending.id)).toBe(true);
     if (stream) {
@@ -456,13 +462,13 @@ describe("saved session feature configuration", () => {
       prefix = "changed_";
       tools.update(toolB.id, { ...tools.materialize(tools.get(toolB.id)!), url: "https://adapter.test/changed-B",
         headers: { Authorization: "Bearer changed-B-secret" } });
-      services.delete(childA.id); services.delete(childB.id); services.delete(rootId); tools.delete(toolA.id); tools.delete(toolB.id);
+      for (const id of [childA.id, childB.id, rootId]) services.update(id, { enabled: false });
       const second = await create({ stream, ...saved(firstBody.id), tools: [], input: "continue pending B" }); expect(second.statusCode).toBe(200);
       const secondBody = result(second); expect(secondBody.status).toBe("completed");
       expect.soft(secondBody.output).toContainEqual(expect.objectContaining({ type: "web_search_call", id: "pending_B", status: "completed",
         action: expect.objectContaining({ sources: [expect.objectContaining({ title: "Synthetic result", url: "https://result.test/" })] }) }));
       expect(texts(secondBody)).toEqual(["answer B"]);
-      expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0]).toMatchObject({ url: "https://adapter.test/B", headers: { authorization: "Bearer original-B-secret" } });
+      expect(adapterCalls).toHaveLength(1); expect(adapterCalls[0]).toMatchObject({ url: "https://adapter.test/changed-B", headers: { authorization: "Bearer changed-B-secret" } });
       expect((modelCalls.at(-1)!.body.input as Array<Record<string, unknown>>).some(item => item.type === "function_call_output" && item.call_id === "pending_B")).toBe(true);
       const receipt = repo.response(secondBody.id, owner.token.id)!.history.flatMap(message => message.content)
         .filter(part => part.type === "tool_result" && part.toolUseId === "pending_B");

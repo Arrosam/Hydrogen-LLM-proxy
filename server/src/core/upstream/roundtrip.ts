@@ -3,7 +3,7 @@ import { missingAnswerReason } from "../ir/answer";
 import { readBoundedBody, MAX_ERROR_BODY_BYTES } from "./body";
 import type { Request } from "../ir/request";
 import { buildResponse, parseResponse, parseStream } from "../format/registry";
-import { collectStream } from "../ir/stream";
+import { collectStream, pruneTruncatedToolCalls } from "../ir/stream";
 import { decodeThinking, decodeThinkingStream } from "../ir/thinkingFormat";
 import { UpstreamStreamError } from "../ir/toolArguments";
 import type { SendTarget, Transport } from "./transport";
@@ -90,6 +90,11 @@ export async function sendBuffered(req: Request, transport: Transport, target: S
       if (!(error instanceof UpstreamStreamError)) throw error;
       return { ok: false, status: 502, kind: "http", message: error.message, usage: response.usage, sentBody, retryable: false };
     }
+    // The same keep/drop decision the streamed collector applies: a max-tokens
+    // finish never contributes an executable tool call, so the non-streaming
+    // path cannot hand one to a hosted-tool loop either.
+    const pruned = pruneTruncatedToolCalls(response.content, response.stopReason);
+    if (pruned !== response.content) response = buildResponse(req.family, { ...response.data(), content: pruned });
     const missing = missingAnswerReason(response.content, response.stopReason);
     if (missing) return { ok: false, status: 502, kind: "http", message: missing, usage: response.usage, sentBody };
     return { ok: true, response, sentBody };

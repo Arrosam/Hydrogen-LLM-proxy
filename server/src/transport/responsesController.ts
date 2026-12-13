@@ -14,7 +14,7 @@ import { parseService, isChatPipeline, isAgent, serviceCategory, serviceThinking
 import { runHostedTools, HostedRunError } from "../execution/hostedToolLoop";
 import { countAttempts } from "../execution/serviceCall";
 import { collectServerToolCalls, serverToolDeclaration, serverToolParts, serverToolResponseContent, ServerToolPreflightError, validateServerToolInput } from "../execution/serverTools";
-import type { ServiceSnapshot } from "../execution/serviceSnapshot";
+import { withLiveTools, type ServiceSnapshot } from "../execution/serviceSnapshot";
 import { ResponseStateError, type ResponseRepo, type StoredResponse, type WireItem } from "../persistence/responseRepo";
 import type { HostedToolRepo } from "../persistence/hostedToolRepo";
 import { bestEffortLogger } from "../observability/requestLogger";
@@ -27,12 +27,17 @@ import { liveResponseWire } from "./liveResponseWire";
 import type { InvokeValue } from "../execution/outcome";
 
 const metadata = z.record(z.string().max(64), z.string().max(512)).refine(v => Object.keys(v).length <= 16, "At most 16 metadata entries");
-const items = z.array(z.record(z.unknown())).max(100);
+const items = z.array(z.record(z.string(), z.unknown())).max(100);
 const page = z.object({ after: z.string().optional(), order: z.enum(["asc", "desc"]).default("desc"), limit: z.coerce.number().int().min(1).max(100).default(20) });
-const idFrom = (req: FastifyRequest, key = "id") => z.record(z.string()).parse(req.params)[key]!;
+const idFrom = (req: FastifyRequest, key = "id") => z.record(z.string(), z.string()).parse(req.params)[key]!;
 const active = (row: Pick<StoredResponse, "status">) => row.status === "queued" || row.status === "in_progress";
 const list = (data: WireItem[], has_more = false) => ({ object: "list", data, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null, has_more });
-type Job = { abort: AbortController; done: Promise<WireItem>; bytes: number; status?: number; error?: string | null; errorBody?: WireItem };
+/** Ceilings on concurrently active response jobs. The per-key one exists so a
+ * single key cannot occupy the whole instance and lock every other key out. */
+const MAX_ACTIVE_JOBS = 32;
+const MAX_ACTIVE_JOBS_PER_KEY = 8;
+
+type Job = { tokenId: number; abort: AbortController; done: Promise<WireItem>; bytes: number; status?: number; error?: string | null; errorBody?: WireItem };
 
 function nativeFailure(family: Family, status: number, message: string, source?: unknown): WireItem {
   const body = buildErrorBody(family, status, message);
@@ -83,17 +88,17 @@ export class ResponsesController {
       if (!row || row.response.store === false) throw new ResponseStateError("Response not found");
       return row;
     };
-    app.get("/v1/responses/:id", { preHandler: auth }, async (req, reply) => {
+    app.get("/v1/responses/:id", { onRequest: auth }, async (req, reply) => {
       const row = owned(req);
       const query = z.object({ stream: z.enum(["true", "false"]).optional(), starting_after: z.coerce.number().int().min(-1).optional() }).parse(req.query);
       if (query.stream === "true") return this.follow(reply, row, query.starting_after ?? -1);
       return row.response;
     });
-    app.delete("/v1/responses/:id", { preHandler: auth }, req => {
+    app.delete("/v1/responses/:id", { onRequest: auth }, req => {
       const row = owned(req); this.repo.deleteResponse(row.id, row.tokenId);
       return { id: row.id, object: "response", deleted: true };
     });
-    app.post("/v1/responses/:id/cancel", { preHandler: auth }, req => {
+    app.post("/v1/responses/:id/cancel", { onRequest: auth }, req => {
       const row = owned(req);
       if (!row.background) throw new ResponseStateError("Only background responses can be cancelled", 400);
       if (!active(row)) return row.response;
@@ -102,7 +107,7 @@ export class ResponsesController {
       this.repo.addEvent(row.id, row.tokenId, { type: "response.cancelled", response: cancelled!.response });
       return cancelled!.response;
     });
-    app.get("/v1/responses/:id/input_items", { preHandler: auth }, req => {
+    app.get("/v1/responses/:id/input_items", { onRequest: auth }, req => {
       const row = owned(req), query = page.parse(req.query);
       let data = row.inputItems.map(publicHistoryItem);
       if (query.order === "desc") data.reverse();
@@ -120,35 +125,35 @@ export class ResponsesController {
       if (!row) throw new ResponseStateError("Conversation not found");
       return row;
     };
-    app.post("/v1/conversations", { preHandler: auth }, req => {
+    app.post("/v1/conversations", { onRequest: auth }, req => {
       const body = conversationBody.parse(req.body ?? {});
       this.validateItems(body.items);
       return present(this.repo.createConversation(req.clientToken!.id, body.metadata, body.items));
     });
-    app.get("/v1/conversations/:id", { preHandler: auth }, req => present(conversation(req)));
-    app.post("/v1/conversations/:id", { preHandler: auth }, req => {
+    app.get("/v1/conversations/:id", { onRequest: auth }, req => present(conversation(req)));
+    app.post("/v1/conversations/:id", { onRequest: auth }, req => {
       const body = z.object({ metadata }).parse(req.body);
       return present(this.repo.updateConversation(idFrom(req), req.clientToken!.id, body.metadata));
     });
-    app.delete("/v1/conversations/:id", { preHandler: auth }, req => {
+    app.delete("/v1/conversations/:id", { onRequest: auth }, req => {
       this.repo.deleteConversation(idFrom(req), req.clientToken!.id);
       return { id: idFrom(req), object: "conversation.deleted", deleted: true };
     });
-    app.get("/v1/conversations/:id/items", { preHandler: auth }, req => {
+    app.get("/v1/conversations/:id/items", { onRequest: auth }, req => {
       const result = this.repo.items(idFrom(req), req.clientToken!.id, page.parse(req.query));
       return list(result.data, result.has_more);
     });
-    app.post("/v1/conversations/:id/items", { preHandler: auth }, req => {
+    app.post("/v1/conversations/:id/items", { onRequest: auth }, req => {
       const body = z.object({ items }).parse(req.body);
       this.validateItems(body.items);
       return list(this.repo.appendItems(idFrom(req), req.clientToken!.id, body.items));
     });
-    app.get("/v1/conversations/:id/items/:itemId", { preHandler: auth }, req => {
+    app.get("/v1/conversations/:id/items/:itemId", { onRequest: auth }, req => {
       const item = this.repo.item(idFrom(req), req.clientToken!.id, idFrom(req, "itemId"));
       if (!item) throw new ResponseStateError("Conversation item not found");
       return item;
     });
-    app.delete("/v1/conversations/:id/items/:itemId", { preHandler: auth }, req => {
+    app.delete("/v1/conversations/:id/items/:itemId", { onRequest: auth }, req => {
       this.repo.deleteItem(idFrom(req), req.clientToken!.id, idFrom(req, "itemId"));
       return present(conversation(req));
     });
@@ -175,10 +180,11 @@ export class ResponsesController {
   }
 
   private async createOwned(req: FastifyRequest, reply: FastifyReply, family: Family): Promise<unknown> {
-    const body = z.record(z.unknown()).parse(req.body), token = req.clientToken!;
+    const body = z.record(z.string(), z.unknown()).parse(req.body), token = req.clientToken!;
     const flags = z.object({ stream: z.boolean().default(false), store: z.boolean().default(true), background: z.boolean().default(false), previous_response_id: z.string().nullable().optional(), conversation: z.union([z.string(), z.object({ id: z.string() })]).nullable().optional(), metadata: metadata.default({}) }).parse(body);
     if (flags.background && (!flags.store || family !== "openai_responses")) throw new ResponseStateError("Background requires Responses with store:true", 400);
-    if (this.jobs.size >= 32) throw new ResponseStateError("Too many active response jobs", 429);
+    if (this.jobs.size >= MAX_ACTIVE_JOBS) throw new ResponseStateError("Too many active response jobs", 429);
+    if ([...this.jobs.values()].filter(job => job.tokenId === token.id).length >= MAX_ACTIVE_JOBS_PER_KEY) throw new ResponseStateError("Too many active response jobs for this API key", 429);
     const extension = z.object({ previous_response_id: z.string().optional() }).parse(body.hydrogen ?? {});
     const previousId = flags.previous_response_id ?? extension.previous_response_id;
     const conversationId = typeof flags.conversation === "string" ? flags.conversation : flags.conversation?.id;
@@ -186,7 +192,7 @@ export class ResponsesController {
     const clean = { ...body }; for (const field of ["hydrogen", "previous_response_id", "conversation", "background"]) delete clean[field];
     if (family === "openai_responses" && body.input !== undefined && typeof body.input !== "string" && !Array.isArray(body.input)) throw new ResponseStateError("input must be a string or an item array", 400);
     if (body.prompt !== undefined) throw new ResponseStateError("Provider-stored prompt templates are not supported", 400);
-    if (Array.isArray(body.input)) this.validateItems(z.array(z.record(z.unknown())).parse(body.input));
+    if (Array.isArray(body.input)) this.validateItems(z.array(z.record(z.string(), z.unknown())).parse(body.input));
     validateServerToolInput(clean, family);
     let request = parseRequest(family, clean);
     const allow = family === "anthropic" ? ["anthropic-beta"] : ["openai-beta", "http-referer", "x-title"];
@@ -224,7 +230,11 @@ export class ResponsesController {
       if (!current || !current.enabled) throw new ResponseStateError("Model service not found");
       snapshot = this.deps.factory.snapshot(current);
     }
-    const service = snapshot.services.find(node => node.id === snapshot!.rootId);
+    // The stored snapshot stays as the session was created; what a turn may USE
+    // is that snapshot minus every tool the operator has since revoked. Applied
+    // per turn, so re-enabling a tool restores it and revoking it is immediate.
+    const usable = withLiveTools(snapshot, this.tools);
+    const service = usable.services.find(node => node.id === usable.rootId);
     if (!service) throw new Error("Session configuration has no root service");
     if (request.requestedService !== service.name) throw new ResponseStateError("A continued session must use its original model service name", 400);
     // Configuration is retained; API key ownership, scope, expiry and quota
@@ -251,8 +261,8 @@ export class ResponsesController {
       .flatMap(part => part.type === "tool_use" && part.hydrogenTool?.instanceId ? [part.hydrogenTool.instanceId] : []));
     if (Buffer.byteLength(JSON.stringify(request.messages)) > MAX_HISTORY_CONTEXT_BYTES) throw new ResponseStateError("Response context exceeds 25 MiB", 413);
     const bound = service.tools;
-    const serverToolNamePrefix = snapshot.serverToolNamePrefix;
-    const executor = this.deps.factory.fromSnapshot(snapshot).executor;
+    const serverToolNamePrefix = usable.serverToolNamePrefix;
+    const executor = this.deps.factory.fromSnapshot(usable).executor;
     // Keep declarations intact until the executor evaluates its effective
     // step policy and request overrides. Reject before reserving/streaming.
     const prepared = executor.prepareTools(request, undefined, { serverTools: { tools: bound, prefix: serverToolNamePrefix } });
@@ -279,7 +289,7 @@ export class ResponsesController {
     const progress = new ProgressRecorder(this.deps.activeRequests, traceId);
     let toolPreflightPassed: (() => void) | undefined;
     const viableStep = prepared.preflightMismatch ? new Promise<void>(resolve => { toolPreflightPassed = resolve; }) : undefined;
-    const job: Job = { abort, done: Promise.resolve(initial), bytes: 0 };
+    const job: Job = { tokenId: token.id, abort, done: Promise.resolve(initial), bytes: 0 };
     this.jobs.set(id, job);
     const emit = async (event: WireItem): Promise<void> => {
       abort.signal.throwIfAborted();

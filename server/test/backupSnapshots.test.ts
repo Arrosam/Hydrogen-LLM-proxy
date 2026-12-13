@@ -175,7 +175,8 @@ describe("portable encrypted session snapshots", () => {
     expect(JSON.parse(decryptSecret(restoredBlob, KEY_B))).toEqual(session.snapshot);
     expect(() => decryptSecret(restoredBlob, KEY_A)).toThrow();
 
-    // Editing live configuration after restore must not recapture the session.
+    // Editing live configuration after restore must not recapture the session,
+    // except that a kept tool is called at its live url with its live headers.
     target.settings.setServerToolNamePrefix("changed_");
     const current = target.tools.materialize(target.tools.get(toolId)!);
     target.tools.update(toolId, { ...current, url: "https://adapter.test/changed", headers: { Authorization: "Bearer changed-header" } });
@@ -184,7 +185,8 @@ describe("portable encrypted session snapshots", () => {
     expect(continued.statusCode, continued.payload).toBe(200); expect(continued.json().status).toBe("completed");
     expect(target.modelCalls).toHaveLength(2); expect(target.adapterCalls).toHaveLength(1);
     expect(target.modelCalls[0].body).toMatchObject({ temperature: 0.2, tools: expect.arrayContaining([{ type: "external_extra" }, expect.objectContaining({ type: "function", name: "original_lookup" })]) });
-    expect(target.adapterCalls[0]).toMatchObject({ url: "https://adapter.test/original", headers: { authorization: TOOL_SECRET } });
+    expect(target.adapterCalls[0]).toMatchObject({ url: "https://adapter.test/changed", headers: { authorization: "Bearer changed-header" } });
+    expect(JSON.stringify(target.adapterCalls)).not.toContain(TOOL_SECRET);
     expect(continued.json().output.some((item: { type: string }) => item.type === "web_search_call")).toBe(true);
     const before = target.modelCalls.length;
     expect((await create(target)).statusCode).toBe(400);

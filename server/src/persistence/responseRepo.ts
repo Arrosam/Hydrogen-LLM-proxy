@@ -14,6 +14,13 @@ export type Conversation = typeof responseConversations.$inferSelect;
 type ResponseInsert = typeof storedResponses.$inferInsert;
 export type WireItem = Record<string, unknown>;
 const RUNNING = ["queued", "in_progress"] as const;
+/**
+ * Conversations one API key may hold at a time. The state routes are exempt
+ * from request quotas, so without a count ceiling a key could create rows
+ * without end. Expired ones stop counting once retention removes them.
+ */
+export const MAX_CONVERSATIONS_PER_KEY = 1000;
+const CONTEXT_LIMIT_MESSAGE = "Conversation exceeds the 25 MiB context limit";
 
 export class ResponseStateError extends Error {
   constructor(message: string, readonly statusCode: number = 404) { super(message); }
@@ -91,8 +98,21 @@ export class ResponseRepo {
     if (active) throw new ResponseStateError("Conversation already has an active response", 409);
   }
 
+  private itemBytes(conversationId: string): number {
+    return this.db.select({ bytes: sql<number>`coalesce(sum(length(cast(${conversationItems.item} as blob))), 0)` }).from(conversationItems)
+      .where(eq(conversationItems.conversationId, conversationId)).get()?.bytes ?? 0;
+  }
+
+  /** Refuse client-supplied items a conversation could never replay anyway. */
+  private assertRoom(storedBytes: number, items: WireItem[]): void {
+    if (storedBytes + Buffer.byteLength(JSON.stringify(items)) > MAX_HISTORY_CONTEXT_BYTES) throw new ResponseStateError(CONTEXT_LIMIT_MESSAGE, 413);
+  }
+
   createConversation(tokenId: number, metadata: Record<string, string>, items: WireItem[] = []): Conversation {
+    this.assertRoom(0, items);
     return this.db.transaction(() => {
+      const held = this.db.select({ count: sql<number>`count(*)` }).from(responseConversations).where(eq(responseConversations.tokenId, tokenId)).get();
+      if ((held?.count ?? 0) >= MAX_CONVERSATIONS_PER_KEY) throw new ResponseStateError("Too many conversations for this API key; delete some first", 429);
       const row = this.db.insert(responseConversations).values({ id: genId("conv"), tokenId, metadata, touchedAt: this.now() }).returning().get();
       this.insertItems(row.id, items);
       return row;
@@ -123,6 +143,7 @@ export class ResponseRepo {
     return this.db.transaction(() => {
       this.requireConversation(id, tokenId);
       this.assertIdle(id, tokenId);
+      this.assertRoom(this.itemBytes(id), items);
       const inserted = this.insertItems(id, items);
       this.db.update(responseConversations).set({ revision: sql`${responseConversations.revision} + 1`, touchedAt: this.now() }).where(eq(responseConversations.id, id)).run();
       return inserted.map(publicHistoryItem);
@@ -145,11 +166,10 @@ export class ResponseRepo {
 
   allItems(id: string, tokenId: number): WireItem[] {
     this.requireConversation(id, tokenId);
-    const size = this.db.select({ bytes: sql<number>`coalesce(sum(length(cast(${conversationItems.item} as blob))), 0)` }).from(conversationItems).where(eq(conversationItems.conversationId, id)).get();
-    if ((size?.bytes ?? 0) > 25 * 1024 * 1024) throw new ResponseStateError("Conversation exceeds the 25 MiB context limit", 413);
+    if (this.itemBytes(id) > MAX_HISTORY_CONTEXT_BYTES) throw new ResponseStateError(CONTEXT_LIMIT_MESSAGE, 413);
     const rows = this.db.select().from(conversationItems).where(eq(conversationItems.conversationId, id)).orderBy(asc(conversationItems.sequence)).all();
     const result = rows.map(row => row.item);
-    if (Buffer.byteLength(JSON.stringify(result)) > MAX_HISTORY_CONTEXT_BYTES) throw new ResponseStateError("Conversation exceeds the 25 MiB context limit", 413);
+    if (Buffer.byteLength(JSON.stringify(result)) > MAX_HISTORY_CONTEXT_BYTES) throw new ResponseStateError(CONTEXT_LIMIT_MESSAGE, 413);
     return result;
   }
 

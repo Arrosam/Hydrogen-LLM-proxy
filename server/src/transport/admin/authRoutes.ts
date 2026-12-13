@@ -29,19 +29,19 @@ export async function authRoutes(app: FastifyInstance, c: Container, sessionGuar
     return { user: c.users.toPublic(user) };
   });
 
-  app.post("/logout", { preHandler: sessionGuard }, async (req, reply) => {
+  app.post("/logout", { onRequest: sessionGuard }, async (req, reply) => {
     c.users.revokeSessions(req.user!.uid);
     reply.clearCookie(SESSION_COOKIE, { path: "/" });
     return { ok: true };
   });
 
-  app.get("/me", { preHandler: sessionGuard }, async (req, reply) => {
+  app.get("/me", { onRequest: sessionGuard }, async (req, reply) => {
     const user = req.user ? c.users.get(req.user.uid) : undefined;
     if (!user) return reply.code(401).send({ error: "unauthorized" });
     return { user: c.users.toPublic(user) };
   });
 
-  app.post("/change-password", { preHandler: sessionGuard }, async (req, reply) => {
+  app.post("/change-password", { onRequest: sessionGuard }, async (req, reply) => {
     const parsed = parse(ChangePasswordSchema, req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
     const result = await c.users.changeOwnPassword(req.user!.uid, parsed.data.newPassword, parsed.data.currentPassword);

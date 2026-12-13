@@ -8,10 +8,41 @@
  * parsing/re-framing would buffer and re-encode file parts for no benefit.
  */
 
+const FORM_DATA = "multipart/form-data";
+const BOUNDARY_PARAM = "boundary";
+/** RFC 2046 boundary: 1-70 "bchars", not ending in a space. */
+const VALID_BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
+/** One `; key=value` parameter, value bare or quoted. Shared by the Content-Type
+ * and Content-Disposition readers so both tokenize parameters the same way. */
+const headerParams = (): RegExp => /(?:^|;)[ \t]*([^=;\s]+)[ \t]*=[ \t]*(?:"((?:\\.|[^"\\])*)"|([^;\r\n]*))/g;
+const paramValue = (m: RegExpMatchArray): string => (m[2] !== undefined ? m[2].replace(/\\(.)/g, "$1") : m[3].trim());
+
+/**
+ * The form's boundary, or null unless the header names exactly one.
+ *
+ * Parameters are tokenized, never searched for: a substring match would take
+ * `xboundary=A` (or a `boundary=` inside another quoted value) for the real
+ * one, and this proxy would then authorize and rewrite a different form from
+ * the one the upstream parses. Duplicates and RFC 2231 `boundary*` forms are
+ * refused for the same reason -- parsers disagree on which one wins.
+ */
 export function multipartBoundary(contentType: string | undefined): string | null {
   if (!contentType) return null;
-  const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
-  return m ? (m[1] ?? m[2]).trim() : null;
+  const typeEnd = contentType.indexOf(";");
+  if (typeEnd === -1 || contentType.slice(0, typeEnd).trim().toLowerCase() !== FORM_DATA) return null;
+  const found = [...contentType.slice(typeEnd).matchAll(headerParams())].filter((m) => m[1].toLowerCase().startsWith(BOUNDARY_PARAM));
+  if (found.length !== 1 || found[0][1].toLowerCase() !== BOUNDARY_PARAM) return null;
+  const boundary = paramValue(found[0]);
+  return VALID_BOUNDARY.test(boundary) ? boundary : null;
+}
+
+/**
+ * The Content-Type to send upstream for a form framed with `boundary`. The
+ * client's own header is never forwarded: the upstream must be handed the one
+ * boundary this proxy parsed with, not a header it might read differently.
+ */
+export function multipartContentType(boundary: string): string {
+  return `${FORM_DATA}; ${BOUNDARY_PARAM}="${boundary}"`;
 }
 
 /** A configured value as a multipart text field: scalars go in plain,
@@ -64,29 +95,36 @@ function scanMultipart(body: Buffer, boundary: string): { parts: Part[]; closing
     const next = findDelimiter(body, marker, current.end);
     const headerEnd = body.indexOf("\r\n\r\n", current.end);
     if (!next || headerEnd === -1 || headerEnd + 4 > next.start - 2) return null;
+    const headers = body.subarray(current.end, headerEnd).toString("utf8");
+    // An RFC 2231 `name*` is a field name this scan would not see but an
+    // upstream may decode -- a second, unrewritten "model". Refuse the form.
+    if (dispositionParams(headers).some(([key]) => key === EXTENDED_NAME_PARAM)) return null;
     parts.push({
       contentStart: headerEnd + 4,
       contentEnd: next.start - 2, // exclude the delimiter's leading CRLF
-      headers: body.subarray(current.end, headerEnd).toString("utf8"),
+      headers,
     });
     current = next;
   }
   return { parts, closingStart: current.start };
 }
 
-function isTextField(headers: string, name: string): boolean {
+const EXTENDED_NAME_PARAM = "name*";
+
+/** A form-data part's Content-Disposition parameters, lower-cased keys in order;
+ * empty for any other part. Every parameter is tokenized so a semicolon inside
+ * another quoted value cannot masquerade as a name. */
+function dispositionParams(headers: string): Array<[key: string, value: string]> {
   const disposition = /(?:^|\r\n)content-disposition:[ \t]*([^\r\n]*)/i.exec(headers)?.[1];
-  if (!disposition || !/^form-data(?:[ \t]*;|[ \t]*$)/i.test(disposition)) return false;
-  // Parse every parameter so a semicolon inside another quoted value cannot
-  // masquerade as a name. Field names are literal, not regular expressions.
-  const params = /(?:^|;)[ \t]*([^=;\s]+)[ \t]*=[ \t]*(?:"((?:\\.|[^"\\])*)"|([^;\r\n]*))/g;
-  let fieldName: string | undefined;
-  for (const m of disposition.matchAll(params)) {
-    const key = m[1].toLowerCase();
-    if (key === "filename" || key === "filename*") return false;
-    if (key === "name") fieldName = m[2] !== undefined ? m[2].replace(/\\(.)/g, "$1") : m[3].trim();
-  }
-  return fieldName === name;
+  if (!disposition || !/^form-data(?:[ \t]*;|[ \t]*$)/i.test(disposition)) return [];
+  return [...disposition.matchAll(headerParams())].map((m) => [m[1].toLowerCase(), paramValue(m)]);
+}
+
+/** Field names are literal, not regular expressions. */
+function isTextField(headers: string, name: string): boolean {
+  const params = dispositionParams(headers);
+  if (params.some(([key]) => key === "filename" || key === "filename*")) return false;
+  return params.filter(([key]) => key === "name").at(-1)?.[1] === name;
 }
 
 /** Read a text field's value from a multipart body, or null when absent. */

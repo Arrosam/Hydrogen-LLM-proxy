@@ -448,7 +448,7 @@ throwaway single-process preview of the production bundle (dev secrets only).
 
 ```
 server/   Fastify + Drizzle (SQLite)
-  src/core/format/      OpenAI ⇄ canonical IR ⇄ Anthropic translation, incl. SSE
+  src/core/format/      OpenAI / Anthropic / Responses ⇄ canonical IR, incl. SSE
   src/core/proxy/       request orchestration
   src/execution/        step engine, Micro Agent runtime, validators, OCR cache
   src/catalog/          models, providers, mappings resolution

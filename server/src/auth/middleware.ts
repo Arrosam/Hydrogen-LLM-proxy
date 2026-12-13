@@ -12,7 +12,9 @@ declare module "fastify" {
 }
 
 /**
- * preHandler factory: require a valid dashboard session cookie. The JWT proves
+ * onRequest hook factory (it must run BEFORE the body is read, so an
+ * unauthenticated caller cannot make the server buffer and parse a large body):
+ * require a valid dashboard session cookie. The JWT proves
  * identity, but its role/enabled claims may be stale or forged, so the live user
  * is re-fetched (the DB is the source of truth for authorization). The user repo
  * is injected.

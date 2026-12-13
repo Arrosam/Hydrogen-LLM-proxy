@@ -5,6 +5,12 @@ const MAX_REQUEST_BYTES = 1_048_576;
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const RESERVED_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection", "upgrade", "trailer"]);
 
+/** Exported without its create-time default: an edit that omits `headers` keeps
+ * the stored ones, and zod 4 would apply a default inside an optional field. */
+export const ToolHeadersSchema = z.record(z.string(), z.string().max(8_192)).refine(headers =>
+  Object.entries(headers).every(([key, value]) => HEADER_NAME.test(key) && !RESERVED_HEADERS.has(key.toLowerCase()) && !/[\r\n\0]/.test(value)),
+"Invalid or reserved HTTP header");
+
 export const HttpToolSchema = z.object({
   name: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   description: z.string().max(8_000).default(""),
@@ -15,9 +21,7 @@ export const HttpToolSchema = z.object({
       return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.hash;
     } catch { return false; }
   }, "Use an HTTP(S) URL without embedded credentials or a fragment"),
-  headers: z.record(z.string(), z.string().max(8_192)).default({}).refine(headers =>
-    Object.entries(headers).every(([key, value]) => HEADER_NAME.test(key) && !RESERVED_HEADERS.has(key.toLowerCase()) && !/[\r\n\0]/.test(value)),
-  "Invalid or reserved HTTP header"),
+  headers: ToolHeadersSchema.default({}),
   bodyTemplate: z.unknown().refine(value => value != null && typeof value === "object" && !Array.isArray(value), "Request template must be a JSON object"),
   /** JSON Pointer: empty selects the entire JSON response; /data/result selects a nested value. */
   resultPath: z.string().max(1_024).default("").refine(path => path === "" || (path.startsWith("/") && !/~(?![01])/.test(path)), "Use a JSON Pointer such as /data/result"),

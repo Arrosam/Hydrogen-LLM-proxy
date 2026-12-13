@@ -114,7 +114,7 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
   /** Reach the provider's models endpoint and report what it serves. Read-only:
    * the list is stored when the provider itself is saved, not here, so a test
    * on a form the user then abandons changes nothing. Testing with the form's
-   * own key is open to any dashboard user; re-using a STORED key is admin-only,
+   * own key is open to any dashboard user (against public hosts only); re-using a STORED key is admin-only,
    * because it sends that decrypted credential to the caller's baseUrl. */
   app.post("/test", async (req, reply) => {
     const parsed = parse(ProviderTest, req.body);
@@ -136,7 +136,12 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
     const selectedProxyId = proxyId !== undefined ? proxyId : stored?.proxyId ?? null;
     if (selectedProxyId !== null && !requireAdmin(req, reply, "test through an egress proxy")) return reply;
     const proxy = c.proxies.forProvider(selectedProxyId);
-    return discoverModels(c.transport, { type, baseUrl, apiKey: key, extraHeaders: extraHeaders ?? null, proxy });
+    const target = { type, baseUrl, apiKey: key, extraHeaders: extraHeaders ?? null };
+    // A non-admin chooses the destination here, so their probe gets the strict
+    // policy for caller-supplied URLs (and, per the check above, never a proxy);
+    // only an admin tests under the operator's own policy.
+    if (req.user?.role !== "admin") return discoverModels(c.clientUrlTransport, { ...target, proxy: null });
+    return discoverModels(c.transport, { ...target, proxy });
   });
 
   /** The stored list for one provider. */
