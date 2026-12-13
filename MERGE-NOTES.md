@@ -63,3 +63,26 @@
     next ordinal (a per-stream Map) and use that ordinal for both cases; keep the canonical index unchanged.
 - `responsesController` "settles a 4/8 MiB stateful client tool call" run close to vitest's 5 s
   default under full-suite load (1.1-3.8 s in isolation); one full run timed out.
+
+## Deferred C13 deletions (manager ruling, card C13 partial)
+
+C13 landed partially (`card/c13`, fast-forwarded into `feat/dsh-mode-rewrite`). The deletions below are
+**deferred**: tests that pass today still exercise them, and the implementation side does not edit tests.
+Order: (1) the test-side session updates or moves the superseded expectations (the known 94 server + 6 web
+failures, and the tests named below) and registers each change in TEST-CHANGES.md; (2) a follow-up C13 pass
+deletes the items and proves with the compiler that no reader is left.
+
+| Deferred deletion (ARCH 2.4 / 11.2 C13) | Still used by (source) | Blocking tests that pass today |
+|---|---|---|
+| `server/src/core/format/forwardEnvelope.ts` (no production caller since C9; re-exports `replacementToolId` from `registry.ts`) | none | `server/test/forwardEnvelope.test.ts` imports `stripForwardEnvelopes` (138 passing, 47 in the known set) |
+| `server/src/core/format/reasoningBridge.ts` (`encodeReasoning`, `encodeRedacted`, `decodeReasoning`, `chatReasoningDetails`, `parseChatReasoningDetails`) | unsealed presentation and v1 decoding in `anthropic.ts`, `completion.ts`, `responses.ts` | `server/test/fixtures/rewrite/harness.ts` (every T-suite), `server/test/redactedThinking.test.ts` |
+| `stripStaleReasoning`, `orderReasoningFirst` (`core/ir/content.ts`) | `responses.ts` render without a replay policy; `anthropic.ts` render of non-Anthropic messages | `server/test/staleReasoning.test.ts` (26 passing) |
+| `ReasoningPart` `origin`, `signature`, `itemId`, `redacted`; `reasoning_start/stop` `id`, `signature`, `redacted`, `origin`; `isRedactedReasoning` pre-rewrite branch | about 95 references in 16 source files | about 39 test files construct parts with these fields |
+| Every branch commented "until card C13" (unsealed pre-rewrite presentation, v1 chained-upstream decoding, absent `replayPolicy` meaning the old output) | `anthropic.ts`, `completion.ts`, `responses.ts`, `core/ir/stream.ts`, `core/ir/thinkingReplay.ts` | the codec and proxy suites asserting the old output |
+| `SendTarget.url` / `ResolvedTarget.url` (superseded by `urls`) and the `url` fallbacks in `roundtrip.ts` and `modelService.ts` | `core/upstream/transport.ts`, `catalog/catalog.ts`, `benchRoutes.ts` | tests that build send targets with `url` only |
+
+Also pending for the test-side session (not for C13): add C7 and C8 to `CARDS.IMPLEMENTED` in
+`server/test/fixtures/rewrite/constants.ts` together with enabling their skipped cases (adding them today
+exposes 140 failures: clientReplayMatrix 122, conversionMatrix4 12, protocolGolden 4, architectureRules 2 for
+missing "Adapted from" headers on `core/format/google/request.ts` and `stream.ts`). C13 enters IMPLEMENTED
+after the follow-up pass.
