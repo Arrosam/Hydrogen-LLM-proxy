@@ -15,6 +15,16 @@ import { responseGeneration, type Generation } from "../execution/modelService";
  * absent or returning nothing = no private bytes on output (ARCH §6.7). */
 export type SealerFor = (generation: Generation) => ClientReplaySealer | undefined;
 
+/** The writer of a delivery without a client token (bench, internal): it places
+ * no carrier, so the codecs take their sealed path and show public content
+ * only, never a raw provider value (ARCH §4.1 step 5, §6.6). */
+export const PUBLIC_ONLY: ClientReplaySealer = Object.freeze({ closeBlock: () => [], finish: () => [] });
+
+/** The stream context of a delivery without a client token: see {@link PUBLIC_ONLY}. */
+export function publicOnlyDelivery(base: StreamContext): StreamContext {
+  return { ...base, sealer: PUBLIC_ONLY, blocks: new BlockAccumulator(() => undefined) };
+}
+
 /** Events on which a serializer seals and places the finalized blocks. */
 const CLOSING_EVENTS: ReadonlySet<StreamEvent["type"]> = new Set(["text_stop", "reasoning_stop", "tool_stop", "content_part", "finish"]);
 

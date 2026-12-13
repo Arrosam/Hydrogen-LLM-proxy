@@ -280,3 +280,22 @@ describe("N-1: an empty assistant item receives its raw run position (ARCH 6.4)"
     expect(carriers).toEqual([{ run: 1, value: companion }]);
   });
 });
+describe("M-7: the bench (no client token) renders public content only, never raw provider bytes (ARCH 4.1 step 5, 6.6)", () => {
+  for (const kind of ["service", "raw"] as const) for (const stream of [false, true]) {
+    it(`${kind} target, ${stream ? "SSE" : "JSON"}`, async () => {
+      state.mode = "anthropic";
+      const login = await call("POST", "/admin/api/login", { username: "admin", password: V.ADMIN_PASSWORD }, {});
+      const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const target = kind === "service"
+        ? { kind, serviceId: c.services.list().find((s: { name: string }) => s.name === "svc-anth").id }
+        : { kind, model: "m-anth", provider: "fake-anth", providerFormat: "anthropic" };
+      const res = await call("POST", "/admin/api/bench/chat", { target, ingress: "anthropic", body: { model: "svc-anth", stream, max_tokens: 64, messages: [{ role: "user", content: "x" }] } }, { cookie });
+      expect(res.status).toBe(200);
+      const shown = stream ? res.text.split("event: bench")[0]! : JSON.stringify(JSON.parse(res.text).response);
+      expect(shown).toContain(V.ANSWER);
+      expect(shown).toContain(V.THOUGHT);
+      expect(shown).not.toContain(V.SIG);
+      expect(shown).not.toContain(V.REDACTED);
+    });
+  }
+});

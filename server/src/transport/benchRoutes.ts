@@ -37,6 +37,7 @@ import { classifyError, type AttemptRecord, type AttemptResult } from "../execut
 import type { Request as CanonicalRequest } from "../core/ir/request";
 import { newAccumulator, tapStream } from "../core/ir/stream";
 import { serializeForLog } from "../util/logPayload";
+import { PUBLIC_ONLY, publicOnlyDelivery } from "./responseWire";
 import { withJsonHeartbeat } from "./jsonKeepalive";
 
 /**
@@ -253,7 +254,8 @@ export async function benchRoutes(app: FastifyInstance, c: Container): Promise<v
         latencyMs,
         served: v.served,
         upstreamRequest: v.upstreamRequest,
-        response: v.response.withThinkingFormat(thinkingFormat).render(ingress, label, { thinkingFormat }),
+        // No client token: public content only, never raw provider bytes (ARCH §4.1 step 5).
+        response: v.response.withThinkingFormat(thinkingFormat).render(ingress, label, { thinkingFormat, sealer: PUBLIC_ONLY }),
         thinkingFormat,
         usage: v.response.usage,
         attemptPath: run.attemptPath,
@@ -487,7 +489,7 @@ async function runChatStream(
       // all three.
       const acc = newAccumulator();
       const shaped = tapStream(withThinkingFormat(v.events, thinkingFormat), acc);
-      for await (const frame of serializeStream(ingress, shaped, { model: label, thinkingFormat })) reply.raw.write(frame);
+      for await (const frame of serializeStream(ingress, shaped, publicOnlyDelivery({ model: label, thinkingFormat }))) reply.raw.write(frame);
       const streamError = acc.error ?? (acc.incomplete ? "upstream stream ended before completion (truncated)" : undefined);
       meta({
         ok: !streamError,
@@ -541,7 +543,7 @@ async function runChatStream(
     }
     const acc = newAccumulator();
     const shaped = tapStream(withThinkingFormat(relayed.events, thinkingFormat), acc);
-    for await (const frame of serializeStream(ingress, shaped, { model: label, thinkingFormat })) {
+    for await (const frame of serializeStream(ingress, shaped, publicOnlyDelivery({ model: label, thinkingFormat }))) {
       reply.raw.write(frame);
     }
     const streamError = acc.error ?? (acc.incomplete ? "upstream stream ended before completion (truncated)" : undefined);
