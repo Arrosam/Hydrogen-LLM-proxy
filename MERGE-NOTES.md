@@ -81,8 +81,8 @@ deletes the items and proves with the compiler that no reader is left.
 | Every branch commented "until card C13" (unsealed pre-rewrite presentation, v1 chained-upstream decoding, absent `replayPolicy` meaning the old output) | `anthropic.ts`, `completion.ts`, `responses.ts`, `core/ir/stream.ts`, `core/ir/thinkingReplay.ts` | the codec and proxy suites asserting the old output |
 | `SendTarget.url` / `ResolvedTarget.url` (superseded by `urls`) and the `url` fallbacks in `roundtrip.ts` and `modelService.ts` | `core/upstream/transport.ts`, `catalog/catalog.ts`, `benchRoutes.ts` | tests that build send targets with `url` only |
 
-Also pending for the test-side session (not for C13): add C7 and C8 to `CARDS.IMPLEMENTED` in
-`server/test/fixtures/rewrite/constants.ts` together with enabling their skipped cases (adding them today
-exposes 140 failures: clientReplayMatrix 122, conversionMatrix4 12, protocolGolden 4, architectureRules 2 for
-missing "Adapted from" headers on `core/format/google/request.ts` and `stream.ts`). C13 enters IMPLEMENTED
-after the follow-up pass.
+Card metadata (`CARDS.IMPLEMENTED` in `server/test/fixtures/rewrite/constants.ts`): C7 and C8 are
+listed as implemented (they are merged; their gated cases run, the same metadata `test/rewrite-tests`
+carries since its unit E together with the fixture fixes those cases need). C13 stays pending: its
+deletions above are deferred and its two gated cases (`architectureRules` core/ir value imports,
+`replayEnvelope` T4 legacy closure) still fail when enabled. C13 enters IMPLEMENTED after the follow-up pass.
