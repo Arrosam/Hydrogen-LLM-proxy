@@ -1,0 +1,24 @@
+{
+  "id": "chatcmpl-golden",
+  "object": "chat.completion",
+  "created": 1,
+  "model": "chat-upstream-model-c1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hi."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 3,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 100
+    }
+  }
+}

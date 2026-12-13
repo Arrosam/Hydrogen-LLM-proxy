@@ -1,0 +1,10 @@
+{
+  "choices": [
+    {
+      "message": {
+        "content": "Done.",
+        "reasoning_content": "Let me reason."
+      }
+    }
+  ]
+}

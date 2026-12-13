@@ -1,0 +1,33 @@
+{
+  "id": "resp_golden",
+  "object": "response",
+  "created_at": 1,
+  "status": "completed",
+  "model": "responses-upstream-model-r1",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_G3",
+      "role": "assistant",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Hi.",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 120,
+    "input_tokens_details": {
+      "cached_tokens": 100
+    },
+    "output_tokens": 7,
+    "output_tokens_details": {
+      "reasoning_tokens": 4
+    },
+    "total_tokens": 127
+  }
+}

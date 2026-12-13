@@ -1,0 +1,22 @@
+{
+  "id": "msg_golden",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-upstream-model-m1",
+  "content": [
+    {
+      "type": "redacted_thinking",
+      "data": "RAWGOLDENREDACTED01"
+    },
+    {
+      "type": "text",
+      "text": "Done."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 7
+  }
+}

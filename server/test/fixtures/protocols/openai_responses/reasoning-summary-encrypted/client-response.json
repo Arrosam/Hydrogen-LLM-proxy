@@ -1,0 +1,17 @@
+{
+  "output": [
+    {
+      "type": "reasoning",
+      "summary": [
+        {
+          "type": "summary_text",
+          "text": "Let me reason."
+        }
+      ],
+      "encrypted_content": "<carrier>"
+    },
+    {
+      "type": "message"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "usage": {
+    "input_tokens": 5,
+    "cache_read_input_tokens": 100,
+    "cache_creation_input_tokens": 20,
+    "output_tokens": 3
+  }
+}

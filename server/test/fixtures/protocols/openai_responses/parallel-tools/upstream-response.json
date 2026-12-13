@@ -1,0 +1,28 @@
+{
+  "id": "resp_golden",
+  "object": "response",
+  "created_at": 1,
+  "status": "completed",
+  "model": "responses-upstream-model-r1",
+  "output": [
+    {
+      "type": "function_call",
+      "id": "fc_G1",
+      "call_id": "call_G1",
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Zürich\"}"
+    },
+    {
+      "type": "function_call",
+      "id": "fc_G2",
+      "call_id": "call_G2",
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Kyoto\"}"
+    }
+  ],
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 7,
+    "total_tokens": 19
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "model": "svc-public",
+  "messages": [
+    {
+      "role": "user",
+      "content": "One"
+    },
+    {
+      "role": "assistant",
+      "content": "Two"
+    },
+    {
+      "role": "user",
+      "content": "Three"
+    }
+  ]
+}

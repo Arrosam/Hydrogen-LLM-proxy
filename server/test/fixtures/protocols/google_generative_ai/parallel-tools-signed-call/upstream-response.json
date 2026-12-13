@@ -1,0 +1,39 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "functionCall": {
+              "id": "g1",
+              "name": "get_weather",
+              "args": {
+                "city": "Zürich"
+              }
+            },
+            "thoughtSignature": "R09MREVOQ0FMTA=="
+          },
+          {
+            "functionCall": {
+              "id": "g2",
+              "name": "get_weather",
+              "args": {
+                "city": "Kyoto"
+              }
+            }
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 12,
+    "candidatesTokenCount": 7,
+    "totalTokenCount": 19
+  },
+  "modelVersion": "gemini-3-pro-upstream",
+  "responseId": "g_golden"
+}

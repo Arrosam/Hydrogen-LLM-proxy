@@ -1,0 +1,23 @@
+{
+  "messages": [
+    {
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "call_E1",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\":\"X\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_E1"
+    }
+  ]
+}

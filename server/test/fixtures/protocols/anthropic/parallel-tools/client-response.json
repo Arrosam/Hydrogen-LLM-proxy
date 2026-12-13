@@ -1,0 +1,19 @@
+{
+  "content": [
+    {
+      "type": "tool_use",
+      "name": "get_weather",
+      "input": {
+        "city": "Zürich"
+      }
+    },
+    {
+      "type": "tool_use",
+      "name": "get_weather",
+      "input": {
+        "city": "Kyoto"
+      }
+    }
+  ],
+  "stop_reason": "tool_use"
+}

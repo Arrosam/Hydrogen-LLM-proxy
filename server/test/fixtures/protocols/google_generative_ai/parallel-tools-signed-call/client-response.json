@@ -1,0 +1,28 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "functionCall": {
+              "name": "get_weather",
+              "args": {
+                "city": "Zürich"
+              }
+            },
+            "thoughtSignature": "<carrier>"
+          },
+          {
+            "functionCall": {
+              "name": "get_weather",
+              "args": {
+                "city": "Kyoto"
+              }
+            }
+          }
+        ]
+      },
+      "finishReason": "STOP"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "messages": [
+    {
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_E1",
+          "name": "get_weather",
+          "input": {
+            "city": "X"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_E1",
+          "is_error": true
+        }
+      ]
+    }
+  ]
+}

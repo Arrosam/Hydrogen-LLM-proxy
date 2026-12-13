@@ -1,0 +1,25 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "Hi."
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 120,
+    "cachedContentTokenCount": 100,
+    "candidatesTokenCount": 3,
+    "thoughtsTokenCount": 4,
+    "totalTokenCount": 127
+  },
+  "modelVersion": "gemini-3-pro-upstream",
+  "responseId": "g_golden"
+}

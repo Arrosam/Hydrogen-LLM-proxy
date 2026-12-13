@@ -1,0 +1,9 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "Calling"
+    }
+  ],
+  "stop_reason": "max_tokens"
+}

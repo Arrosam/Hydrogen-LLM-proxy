@@ -1,0 +1,9 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "Four"
+    }
+  ],
+  "stop_reason": "end_turn"
+}

@@ -1,0 +1,38 @@
+{
+  "id": "resp_golden",
+  "object": "response",
+  "created_at": 1,
+  "status": "completed",
+  "model": "responses-upstream-model-r1",
+  "output": [
+    {
+      "type": "reasoning",
+      "id": "rs_GOLDEN1",
+      "summary": [
+        {
+          "type": "summary_text",
+          "text": "Let me reason."
+        }
+      ],
+      "encrypted_content": "RAWGOLDENRESPENC"
+    },
+    {
+      "type": "message",
+      "id": "msg_G1",
+      "role": "assistant",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Done.",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 7,
+    "total_tokens": 19
+  }
+}

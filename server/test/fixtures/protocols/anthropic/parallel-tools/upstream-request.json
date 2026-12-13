@@ -1,0 +1,18 @@
+{
+  "tools": [
+    {
+      "name": "get_weather"
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Zürich and Kyoto?"
+        }
+      ]
+    }
+  ]
+}

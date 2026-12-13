@@ -1,0 +1,29 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "thought": true,
+            "text": "Let me reason.",
+            "thoughtSignature": "R09MREVOVEhPVUdIVA=="
+          },
+          {
+            "text": "Done.",
+            "thoughtSignature": "R09MREVOVEVYVA=="
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 12,
+    "candidatesTokenCount": 7,
+    "totalTokenCount": 19
+  },
+  "modelVersion": "gemini-3-pro-upstream",
+  "responseId": "g_golden"
+}
