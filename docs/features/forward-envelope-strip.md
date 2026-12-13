@@ -37,6 +37,14 @@ Exclusions: no decryption, no GCM check, no key or key derivation, no new storag
 | Responses | `input[type=function_call].id`, `input[type=message].id` (reserved; missing `type` means message) | Delete `id`. `call_id` is untouched. |
 | Google | — | No ingress on 2.3.x. |
 
+**Amendment 2026-12-13 (branch `fix/c0-thinking-signature`; supersedes the first and sixth rows above and ARCH §11.4 on these points).** A real end-to-end run against `api.anthropic.com` (claude-haiku-4-5, case 5) showed that keeping readable thinking without its signature fails: first-party Anthropic answers 400 `messages.1.content.0.thinking.signature: Field required`, which breaks AC4. Rule now:
+
+- Anthropic `thinking` whose `signature` is an envelope: remove the whole block, readable text included (same as `redacted_thinking`), for every upstream. 2.3.x has no per-provider replay policy, and this matches owner decision D1 (foreign thinking is dropped for `api.anthropic.com`).
+- Responses `reasoning` whose `encrypted_content` is an envelope: remove the whole item, even with a readable `summary`/`content`. Kept, it became unsigned thinking on an Anthropic upstream and a reasoning item with no `encrypted_content` on a `store:false` Responses upstream, which cannot be resolved by id.
+- An Anthropic message whose content the strip empties is removed, matching what `normalizeMessages` already does for Chat and Responses; Anthropic combines the consecutive same-role turns that remain. A message the client sent already empty is left alone.
+- Chat is unchanged: removing carrier `reasoning_details` entries never left an unsigned block (an envelope entry was never parsed into reasoning), and an assistant message left with nothing is already dropped by `normalizeMessages`.
+- Known limit, unchanged from `main` and not created by the strip: plain reasoning text that a Chat or Responses client sends without any signature still renders as unsigned thinking on an Anthropic upstream.
+
 Everything else, including 2.3.x v1 envelopes (`hydrogen-redacted-thinking-v1:`), raw provider signatures and plain reasoning text, is unchanged. The function is copy-on-write: a body without envelopes is returned as the same object, and the caller's body is never mutated, so requests without envelopes take exactly the current code path.
 
 ## Acceptance criteria and evidence
