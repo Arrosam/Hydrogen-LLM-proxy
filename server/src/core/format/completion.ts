@@ -24,7 +24,7 @@ import {
 } from "../ir/content";
 import { asEffortLevel, type GenerationParams, type ResponseFormat, type ThinkingLevel } from "../ir/params";
 import { ThinkingPolicy } from "../ir/thinking";
-import { collectEvents, frameData, parseSSE, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
+import { collectEvents, frameData, parseSSE, sealingOf, type ResponseData, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
@@ -992,8 +992,9 @@ export class OpenAICompletionResponse extends Response {
     const toolOrdinals = new ToolOrdinals();
     // Sealing needs both the generation's accumulator and its writer; without
     // them the stream renders exactly as before (no private bytes).
-    const blocks = ctx.sealer ? ctx.blocks : undefined;
-    const sealer = blocks ? ctx.sealer : undefined;
+    const seal = sealingOf(ctx);
+    const blocks = seal?.blocks;
+    const sealer = seal?.sealer;
 
     const chunk = (payload: Record<string, unknown>): string =>
       `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, ...payload })}\n\n`;

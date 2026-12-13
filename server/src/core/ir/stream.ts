@@ -104,6 +104,15 @@ export interface StreamContext {
   blocks?: BlockAccumulator;
 }
 
+/** A stream's sealing pair: the generation's writer plus its block accumulator. */
+export interface StreamSealing { sealer: ClientReplaySealer; blocks: BlockAccumulator }
+
+/** The sealing pair of `ctx` when execution set both, or undefined: the client
+ * stream renders unsealed (no private bytes). The one rule every codec uses. */
+export function sealingOf(ctx: StreamContext): StreamSealing | undefined {
+  return ctx.sealer && ctx.blocks ? { sealer: ctx.sealer, blocks: ctx.blocks } : undefined;
+}
+
 // --- generic SSE frame parser -------------------------------------------
 
 export interface SSEFrame {

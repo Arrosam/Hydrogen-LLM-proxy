@@ -21,7 +21,7 @@ import {
 } from "../ir/content";
 import { asEffortLevel, type GenerationParams, type ResponseFormat, type ThinkingLevel } from "../ir/params";
 import { ThinkingPolicy } from "../ir/thinking";
-import { collectEvents, frameData, parseSSE, type StreamContext, type StreamEvent } from "../ir/stream";
+import { collectEvents, frameData, parseSSE, sealingOf, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
@@ -1051,7 +1051,7 @@ export class OpenAIResponsesResponse extends Response {
     let outputIndex = 0;
     // Sealing needs the generation's accumulator and its writer; without them
     // the stream renders as before (no private bytes, pre-rewrite ids).
-    const seal = ctx.sealer && ctx.blocks ? { sealer: ctx.sealer, blocks: ctx.blocks } : undefined;
+    const seal = sealingOf(ctx);
     // Sealed values waiting for a free output index (no item open).
     const pending: string[] = [];
 

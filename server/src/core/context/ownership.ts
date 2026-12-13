@@ -4,7 +4,7 @@
 // dist/api/transform-messages.js (isSameModel), MIT, Copyright (c) 2025 Mario
 // Zechner / Copyright (c) 2026 Earendil Inc. Modified for Hydrogen. See
 // THIRD_PARTY_NOTICES.md.
-import type { ContentPart, Message } from "../ir/content";
+import { withoutBinding, type ContentPart, type Message } from "../ir/content";
 import { REPLAY_PROTOCOL, type BlockBinding, type Producer } from "../ir/producer";
 import type { DegradeReason, ProjectionReport, ProjectionTarget } from "./types";
 
@@ -35,13 +35,6 @@ export function isExactOwner(source: Producer, target: Producer): boolean {
 /** Increment one degrade counter of the report. */
 export function countDegraded(report: ProjectionReport, reason: DegradeReason, by = 1): void {
   report.degraded[reason] = (report.degraded[reason] ?? 0) + by;
-}
-
-/** Copy of a part without its binding (the binding is indivisible). */
-export function withoutBinding<P extends ContentPart>(part: P): P {
-  if (!("binding" in part)) return part;
-  const { binding: _dropped, ...rest } = part as P & { binding?: BlockBinding };
-  return rest as P;
 }
 
 /** Step 3 for one part in isolation: the replay kind belongs to the bound

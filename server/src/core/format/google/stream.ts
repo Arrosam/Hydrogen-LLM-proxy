@@ -7,11 +7,9 @@ import { StringDecoder } from "node:string_decoder";
 import { genId, nowSeconds } from "../../../util/ids";
 import { isRedactedReasoning, type BindablePart, type StopReason } from "../../ir/content";
 import type { PartReplay } from "../../ir/producer";
-import { frameData, parseSSE, safeParseJson, type BoundBlock, type StreamContext, type StreamEvent } from "../../ir/stream";
+import { frameData, parseSSE, safeParseJson, sealingOf, type BoundBlock, type StreamContext, type StreamEvent } from "../../ir/stream";
 import { MAX_SSE_FRAME_BYTES, MalformedStreamError, UpstreamStreamError } from "../../ir/toolArguments";
 import type { Usage } from "../../ir/usage";
-import type { ClientReplaySealer } from "../../envelope/types";
-import type { BlockAccumulator } from "../../ir/stream";
 import { assertStreamFamily, num, numOrUndef, safeJsonParse, strOrUndef } from "../wire";
 import { googleErrorEvent, stoppedEvent } from "./errors";
 import {
@@ -332,11 +330,6 @@ export async function* parseGoogleStream(readable: AsyncIterable<Buffer | string
 
 type ClientChunk = Record<string, unknown>;
 
-/** The generation's writer plus the shared accumulator, or undefined: render
- * unsealed, as before (no private bytes). */
-function sealingOf(ctx: StreamContext): { sealer: ClientReplaySealer; blocks: BlockAccumulator } | undefined {
-  return ctx.sealer && ctx.blocks ? { sealer: ctx.sealer, blocks: ctx.blocks } : undefined;
-}
 
 /** A call buffered until its stop: Google emits a functionCall whole. */
 type PendingCall = { id: string; name: string; args: string[] };

@@ -24,7 +24,7 @@ import {
 import { asEffortLevel, type GenerationParams, type ThinkingLevel } from "../ir/params";
 import { parseAnthropicVersion, validateAnthropicBody, type AnthropicVersion } from "./anthropicVersion";
 import { ANTHROPIC_EFFORTS, ThinkingPolicy } from "../ir/thinking";
-import { collectEvents, frameData, parseSSE, type BlockAccumulator, type BoundBlock, type StreamContext, type StreamEvent } from "../ir/stream";
+import { collectEvents, frameData, parseSSE, sealingOf, type BoundBlock, type StreamContext, type StreamEvent } from "../ir/stream";
 import { genId, nowSeconds } from "../../util/ids";
 import {
   applyNonCanonical,
@@ -690,12 +690,6 @@ function clientBlocks(p: ContentPart): unknown[] {
 /** One citation without its allowlisted private fields. */
 function publicCitation(citation: unknown): unknown {
   return (extractNativeFields({ type: ANTHROPIC_REPLAY.TEXT_BLOCK_TYPE, citations: [citation] }).value.citations as unknown[])[0];
-}
-
-/** The generation's writer plus the shared block accumulator (both set per
- * generation by execution), or undefined: render unsealed, as before. */
-function sealingOf(ctx: StreamContext): { sealer: ClientReplaySealer; blocks: BlockAccumulator } | undefined {
-  return ctx.sealer && ctx.blocks ? { sealer: ctx.sealer, blocks: ctx.blocks } : undefined;
 }
 
 /** An event's part with the event's replay attached as a pending binding, so
