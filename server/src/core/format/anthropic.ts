@@ -1,6 +1,7 @@
 import { providerErrorEvent } from "../upstream/providerError";
 import { decodeReasoning, encodeReasoning } from "./reasoningBridge";
-import type { RenderTarget } from "../ir/request";
+import type { ParseOptions, RenderTarget } from "../ir/request";
+import { isEnvelopeValue } from "./forwardEnvelope";
 import { Response, type RenderOptions } from "../ir/response";
 import {
   normalizeMessages,
@@ -122,7 +123,30 @@ function imageSourceToBlock(source: ImagePart["source"]): unknown {
   return { type: "base64", media_type: source.mediaType, data: source.data };
 }
 
-function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> = new Map(), response = false): ContentPart[] {
+/** Receives one client carrier value and the index of the part it was attached
+ * to (absent for a carrier-only companion block). */
+type CarrierSink = (value: string, directPart?: number) => void;
+
+/** Outside an assistant run a carrier is still removed, never recorded. */
+const ignoreCarrier: CarrierSink = () => undefined;
+
+/**
+ * A client thinking/redacted block whose signature/data is a Hydrogen carrier
+ * (ARCH §6.2, §6.4 step 1): the value goes to the sink and never into the
+ * canonical history. Readable thinking stays as unsigned reasoning; a block
+ * with nothing readable is a companion and disappears. False for any other
+ * value, which keeps its pre-rewrite handling.
+ */
+function takeCarrier(b: Record<string, unknown>, parts: ContentPart[], carrier: CarrierSink | undefined): boolean {
+  const value = b.type === "redacted_thinking" ? b.data : b.signature;
+  if (!carrier || !isEnvelopeValue(value)) return false;
+  const text = b.type === "thinking" ? String(b.thinking ?? "") : "";
+  if (text) parts.push({ type: "reasoning", text });
+  carrier(value as string, text ? parts.length - 1 : undefined);
+  return true;
+}
+
+function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> = new Map(), response = false, carrier?: CarrierSink): ContentPart[] {
   if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
   if (!Array.isArray(content)) return [];
   const parts: ContentPart[] = [];
@@ -141,9 +165,11 @@ function blocksToParts(content: unknown, pendingUses: Map<string, ToolUsePart> =
     }
     switch (typeof b.type === "string" && b.type.endsWith("_tool_result") ? "server_tool_result" : b.type) {
       case "thinking":
+        if (takeCarrier(b, parts, carrier)) break;
         parts.push((typeof b.signature === "string" ? decodeReasoning(b.signature) : null) ?? { type: "reasoning", origin: "anthropic", text: String(b.thinking ?? ""), signature: b.signature != null ? String(b.signature) : undefined });
         break;
       case "redacted_thinking":
+        if (takeCarrier(b, parts, carrier)) break;
         // Opaque bytes; only a same-family replay can restore them. Never
         // rewrite the text -- a signature over altered text can never verify.
         parts.push({ type: "reasoning", origin: "anthropic", text: "", redacted: true, signature: b.data != null ? String(b.data) : undefined });
@@ -454,7 +480,7 @@ function parseParams(body: Record<string, unknown>): GenerationParams {
 export class AnthropicRequest extends WireRequest {
   readonly family = "anthropic" as const;
 
-  static parse(body: Record<string, unknown>, version?: AnthropicVersion): AnthropicRequest {
+  static parse(body: Record<string, unknown>, version?: AnthropicVersion, opts?: ParseOptions): AnthropicRequest {
     const contract = parseAnthropicVersion(version);
     validateAnthropicBody(body, contract);
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
@@ -462,11 +488,18 @@ export class AnthropicRequest extends WireRequest {
     // Server-tool uses and their results are separate messages, so pairing them
     // needs the whole request, not one message's block list.
     const pendingServerTools = new Map<string, ToolUsePart>();
+    // Carrier values are taken from assistant messages before normalization;
+    // `run` counts assistant wire messages (manager ruling 3).
+    let run = 0;
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== "object") continue;
       const m = raw as Record<string, unknown>;
       if (m.role !== "assistant" && m.role !== "user" && m.role !== "system") throw new FormatConversionError("Unsupported Anthropic message role");
-      messages.push({ role: m.role, content: blocksToParts(m.content, pendingServerTools), anthropic: true });
+      const carrier: CarrierSink = m.role === "assistant"
+        ? ((assistantRun: number) => (value: string, directPart?: number) => {
+          opts?.carriers?.push({ run: assistantRun, value, ...(directPart !== undefined ? { directPart } : {}) });
+        })(run++) : ignoreCarrier;
+      messages.push({ role: m.role, content: blocksToParts(m.content, pendingServerTools, false, carrier), anthropic: true });
     }
     return new AnthropicRequest({
       anthropicVersion: contract,
