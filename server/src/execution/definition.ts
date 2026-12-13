@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { GENERATION_PARAM_KEYS, mergeOverrides, type GenerationParams, type RequestOverrides } from "../core/ir/params";
 import type { ThinkingFormat } from "../core/ir/thinkingFormat";
+import { ANTHROPIC_EFFORTS } from "../core/ir/thinking";
 
 /**
  * Persisted shape of a Model Service / Micro Agent. This is the config a
@@ -151,6 +152,8 @@ export const OverridesSchema = z
     maxTokens: z.number().int().min(1).max(1_000_000),
     completionTokenKey: z.enum(["max_tokens", "max_completion_tokens"]),
     anthropicThinking: z.record(z.string(), z.unknown()),
+    /** Native Messages effort; independent of, and outranking, a thinking level's default. */
+    anthropicEffort: z.enum(ANTHROPIC_EFFORTS),
     responsesReasoning: z.record(z.string(), z.unknown()),
     responsesText: z.record(z.string(), z.unknown()),
     cacheHint: z.boolean(),

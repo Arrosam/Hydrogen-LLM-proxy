@@ -42,5 +42,27 @@
   Completions stream can emit `tool_calls[].index` values that are not 0-based and sequential
   (for example 1 after a text block). Upstream-relayed streams are unaffected. Some client SDKs
   assume sequential indexes; consider remapping in the Chat serializer.
-- The follow-up branch `review/anthropic-protocol-update` (7 commits on top of theirs) is merged
-  separately; see that merge commit.
+
+## Second merge: review/anthropic-protocol-update (b519243)
+
+Seven follow-up commits on top of theirs (prewarm rule shared via `missingAnswerFor`/`isAnthropicPrewarm`,
+explicit effort outranks the thinking-level default, stored/ingress Anthropic version honoured in
+provider tests and bench, per-endpoint Anthropic version selector in the web UI). Merged because
+the owner asked for all unlanded work; it is already on origin.
+
+| File | Resolution |
+|---|---|
+| `core/upstream/roundtrip.ts` | Ours' max-tokens prune kept, then theirs' `missingAnswerFor(req, response)`. The prewarm exemption still needs a zero-max-tokens Anthropic request, so pruning cannot fake a prewarm |
+| `transport/admin/providerRoutes.ts` | Theirs' stored-version fallback + ours' strict non-admin transport split |
+| `transport/proxyController.ts` | Union of imports (`usageEstimate` + `missingAnswerFor`) |
+| `core/format/responses.ts` | Theirs' `isAnthropicPrewarm` import added; `FormatConversionError` imported once |
+| `core/format/anthropic.ts` | Theirs' `ANTHROPIC_EFFORTS` + ours' `frameData` |
+
+## Residual risks
+
+- Theirs' `fabricateStream` numbers tool calls by content position, so a fabricated Chat
+  Completions stream can emit `tool_calls[].index` values that are not 0-based and sequential
+  (for example 1 after a text block). Upstream-relayed streams are unaffected. Some client SDKs
+  assume sequential indexes; consider remapping in the Chat serializer.
+- `responsesController` "settles a 4/8 MiB stateful client tool call" run close to vitest's 5 s
+  default under full-suite load (1.1-3.8 s in isolation); one full run timed out.

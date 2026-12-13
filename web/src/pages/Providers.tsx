@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { api, ApiError } from "../api";
 import { useAsync } from "../lib/hooks";
 import { useAuth } from "../auth";
@@ -8,6 +8,7 @@ import { Modal } from "../components/Modal";
 import { ModelList } from "../components/ModelList";
 import { useToast } from "../components/Toast";
 import { useI18n } from "../lib/i18n";
+import { ANTHROPIC_VERSIONS, DEFAULT_ANTHROPIC_VERSION } from "../../../server/src/core/format/anthropicVersion";
 import type { AnthropicVersion, Provider, ProviderEndpoint, ProviderModels, ProviderTestResult, ProviderType, Proxy } from "../types";
 
 interface Data {
@@ -28,8 +29,8 @@ interface FormState {
   name: string;
   type: ProviderType;
   baseUrl: string;
-  /** Preserved until the version selector is added; editing other fields must
-   * neither clear the operator's format choice nor test a different version. */
+  /** Null = never chosen (legacy default). Kept as-is until the operator picks
+   * one, so opening and saving never migrates an endpoint silently. */
   anthropicVersion: AnthropicVersion | null;
   altEndpoints: ProviderEndpoint[];
   apiKey: string;
@@ -61,6 +62,28 @@ const EMPTY: FormState = {
   test: null,
 };
 
+/** One endpoint's upstream Messages format. Shared by the primary endpoint and
+ * every alternate row so both show the same options and default. */
+function AnthropicVersionSelect({ value, onChange, id, ariaLabel, className = "select" }: {
+  value: AnthropicVersion | null | undefined;
+  onChange: (version: AnthropicVersion) => void;
+  id?: string;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <select id={id} aria-label={ariaLabel} className={className} value={value ?? DEFAULT_ANTHROPIC_VERSION}
+      onChange={(e) => onChange(e.target.value as AnthropicVersion)}>
+      {ANTHROPIC_VERSIONS.map((version) => (
+        <option key={version} value={version}>
+          {version === DEFAULT_ANTHROPIC_VERSION ? t("providers.field.anthropicVersion.default", { version }) : version}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 export function Providers() {
   const { t } = useI18n();
   const { user } = useAuth();
@@ -68,6 +91,7 @@ export function Providers() {
   // "test with the stored key") is admin-only on the server. Managers get the
   // read-only view the catalog and service editors need.
   const isAdmin = user?.role === "admin";
+  const versionId = useId();
   const TYPE_LABELS: Record<ProviderType, string> = {
     openai_completion: t("providers.type.openai_completion"),
     openai_responses: t("providers.type.openai_responses"),
@@ -362,6 +386,14 @@ export function Providers() {
                     : t("providers.field.baseUrl.hint.openai_completion")}
               </p>
             </div>
+            {form.type === "anthropic" && (
+              <div>
+                <label className="label" htmlFor={versionId}>{t("providers.field.anthropicVersion.label")}</label>
+                <AnthropicVersionSelect id={versionId} value={form.anthropicVersion}
+                  onChange={(anthropicVersion) => setForm({ ...form, anthropicVersion })} />
+                <p className="mt-1 text-xs text-ink-500">{t("providers.field.anthropicVersion.hint")}</p>
+              </div>
+            )}
             <div>
               <label className="label">{t("providers.field.altEndpoints.label")} <span className="normal-case text-ink-500">{t("providers.field.altEndpoints.optional")}</span></label>
               <p className="mb-2 text-xs text-ink-500">{t("providers.field.altEndpoints.hint")}</p>
@@ -376,6 +408,11 @@ export function Providers() {
                       <option key={tp} value={tp}>{TYPE_LABELS[tp]}</option>
                     ))}
                   </select>
+                  {ep.type === "anthropic" && (
+                    <AnthropicVersionSelect className="select w-44" value={ep.anthropicVersion}
+                      ariaLabel={t("providers.field.anthropicVersion.altLabel", { n: i + 1 })}
+                      onChange={(anthropicVersion) => setForm({ ...form, altEndpoints: form.altEndpoints.map((x, j) => (j === i ? { ...x, anthropicVersion } : x)) })} />
+                  )}
                   <input
                     className="input font-mono text-xs"
                     value={ep.baseUrl}

@@ -145,7 +145,10 @@ export async function providerRoutes(app: FastifyInstance, c: Container): Promis
     const selectedProxyId = proxyId !== undefined ? proxyId : stored?.proxyId ?? null;
     if (selectedProxyId !== null && !requireAdmin(req, reply, "test through an egress proxy")) return reply;
     const proxy = c.proxies.forProvider(selectedProxyId);
-    const target = { type, baseUrl, anthropicVersion, apiKey: key, extraHeaders: extraHeaders ?? null };
+    // Same convention as the key and proxy: omitted on an existing provider means
+    // its stored version, while an explicit null still selects the legacy default.
+    const version = anthropicVersion !== undefined ? anthropicVersion : stored?.anthropicVersion ?? null;
+    const target = { type, baseUrl, anthropicVersion: version, apiKey: key, extraHeaders: extraHeaders ?? null };
     // A non-admin chooses the destination here, so their probe gets the strict
     // policy for caller-supplied URLs (and, per the check above, never a proxy);
     // only an admin tests under the operator's own policy.

@@ -13,6 +13,19 @@ export function parseAnthropicVersion(value: unknown): AnthropicVersion {
   throw new FormatConversionError("Unsupported anthropic-version");
 }
 
+/** The ingress contract for a client request: only Messages clients have one,
+ * selected by their own `anthropic-version` header (missing = legacy). */
+export function ingressAnthropicVersion(family: string, header: unknown): AnthropicVersion | undefined {
+  return family === "anthropic" ? parseAnthropicVersion(header) : undefined;
+}
+
+/** Anthropic cache prewarm (prompt-caching "Pre-warming the cache"): a Messages
+ * client's `max_tokens: 0`. Only parsing a Messages request sets the ingress
+ * version, so an OpenAI-family client's zero ceiling never qualifies. */
+export function isAnthropicPrewarm(request: { anthropicVersion?: AnthropicVersion; params: { maxTokens?: number } }): boolean {
+  return request.anthropicVersion !== undefined && request.params.maxTokens === 0;
+}
+
 /** Validate the version at each boundary. A legacy input can be valid yet not
  * representable upstream; throwing here leaves ordinary fallback available. */
 export function validateAnthropicBody(body: Record<string, unknown>, version: AnthropicVersion): void {
@@ -41,8 +54,11 @@ export function validateAnthropicBody(body: Record<string, unknown>, version: An
     const thinking = body.thinking as Record<string, unknown> | undefined;
     const output = body.output_config as Record<string, unknown> | undefined;
     const choice = body.tool_choice as Record<string, unknown> | undefined;
-    if (body.stream === true || thinking && thinking.type !== "disabled" || output?.format != null || choice?.type === "any" || choice?.type === "tool") {
-      throw new FormatConversionError("max_tokens: 0 prewarming cannot stream, enable thinking, constrain output, or force tools");
+    // Only manual thinking is incompatible (prompt-caching "Limitations"). A
+    // prewarm must reuse the follow-up's adaptive/between_tools config, because
+    // the thinking config is part of the cache key.
+    if (body.stream === true || thinking?.type === "enabled" || output?.format != null || choice?.type === "any" || choice?.type === "tool") {
+      throw new FormatConversionError("max_tokens: 0 prewarming cannot stream, use manual thinking, constrain output, or force tools");
     }
   }
 }

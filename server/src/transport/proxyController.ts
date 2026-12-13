@@ -4,7 +4,7 @@ import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { Family } from "../core/format/family";
 import { parseRequest, serializeStream } from "../core/format/registry";
-import { parseAnthropicVersion } from "../core/format/anthropicVersion";
+import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import { FormatConversionError } from "../core/format/errors";
 import { buildErrorBody, buildErrorFrame, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
 import {
@@ -15,7 +15,7 @@ import {
 } from "../core/ir/stream";
 import { ZERO_USAGE, type Usage } from "../core/ir/usage";
 import { estimateRequestTokens, settleUsage } from "../core/ir/usageEstimate";
-import { missingAnswerReason, requireAnswer } from "../core/ir/answer";
+import { missingAnswerFor, requireAnswer } from "../core/ir/answer";
 import { UpstreamStreamError } from "../core/ir/toolArguments";
 import type { AttemptFailure } from "../execution/steps";
 import { validateServerToolInput } from "../execution/serverTools";
@@ -278,7 +278,7 @@ export class ProxyController {
     let request;
     try {
       validateServerToolInput(body, ingress);
-      request = parseRequest(ingress, body, ingress === "anthropic" ? parseAnthropicVersion(req.headers["anthropic-version"]) : undefined);
+      request = parseRequest(ingress, body, ingressAnthropicVersion(ingress, req.headers["anthropic-version"]));
     } catch (error) {
       // Conversion validators emit field-level, content-free descriptions. Do
       // not reflect arbitrary parser exceptions or raw client/provider payloads.
@@ -428,8 +428,8 @@ export class ProxyController {
       // than silently falling back to original and leaking hidden thinking.
       const replayError = thinkingReplayError(value.response.content, thinkingFormat, value.family);
       const shapedResponse = replayError ? value.response : value.response.withThinkingFormat(thinkingFormat);
-      const responseError = replayError ?? missingAnswerReason(value.response.content, value.response.stopReason, request.family === "anthropic" && request.params.maxTokens === 0) ??
-        missingAnswerReason(shapedResponse.content, shapedResponse.stopReason, request.family === "anthropic" && request.params.maxTokens === 0);
+      const responseError = replayError ?? missingAnswerFor(request, value.response) ??
+        missingAnswerFor(request, shapedResponse);
       const responseStatus = replayError ? 400 : responseError ? 502 : 200;
       const clientBody = responseError ? buildErrorBody(ingress, responseStatus, responseError)
         : shapedResponse.render(ingress, serviceName, { thinkingFormat });
