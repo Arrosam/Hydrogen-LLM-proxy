@@ -1,0 +1,12 @@
+{
+  "type": "message",
+  "role": "assistant",
+  "model": "svc-public",
+  "content": [
+    {
+      "type": "text",
+      "text": "Hi there."
+    }
+  ],
+  "stop_reason": "end_turn"
+}

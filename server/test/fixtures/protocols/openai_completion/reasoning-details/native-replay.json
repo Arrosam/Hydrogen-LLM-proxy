@@ -1,0 +1,20 @@
+{
+  "reasoning": "Let me reason.",
+  "text": "Done.",
+  "details": [
+    {
+      "type": "reasoning.text",
+      "text": "Let me reason.",
+      "signature": "RAWGOLDENDETAILSIG",
+      "format": "anthropic-claude-v1",
+      "index": 0
+    },
+    {
+      "type": "reasoning.encrypted",
+      "data": "RAWGOLDENENCRYPTED",
+      "format": "openai-responses-v1",
+      "index": 1
+    }
+  ],
+  "calls": []
+}

@@ -1,0 +1,11 @@
+{
+  "model": "svc-public",
+  "max_tokens": 256,
+  "system": "You are a careful assistant.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Hello"
+    }
+  ]
+}

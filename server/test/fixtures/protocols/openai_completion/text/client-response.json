@@ -1,0 +1,13 @@
+{
+  "object": "chat.completion",
+  "model": "svc-public",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "Hi there."
+      },
+      "finish_reason": "stop"
+    }
+  ]
+}

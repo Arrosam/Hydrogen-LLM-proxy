@@ -1,0 +1,10 @@
+{
+  "model": "svc-public",
+  "input": [
+    {
+      "role": "user",
+      "content": "Think."
+    }
+  ],
+  "store": false
+}

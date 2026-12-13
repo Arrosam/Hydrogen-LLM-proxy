@@ -1,0 +1,13 @@
+{
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "Let me reason.",
+      "signature": "<carrier>"
+    },
+    {
+      "type": "text",
+      "text": "Done."
+    }
+  ]
+}

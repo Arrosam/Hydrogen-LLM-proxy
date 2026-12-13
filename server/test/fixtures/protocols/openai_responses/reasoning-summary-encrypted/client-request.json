@@ -1,0 +1,13 @@
+{
+  "model": "svc-public",
+  "input": [
+    {
+      "role": "user",
+      "content": "Think."
+    }
+  ],
+  "reasoning": {
+    "effort": "medium"
+  },
+  "store": false
+}

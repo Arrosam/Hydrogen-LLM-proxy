@@ -1,0 +1,28 @@
+{
+  "contents": [
+    {
+      "role": "user"
+    },
+    {
+      "role": "model"
+    },
+    {
+      "role": "user",
+      "parts": [
+        {
+          "functionResponse": {
+            "name": "get_weather",
+            "parts": [
+              {
+                "inlineData": {
+                  "mimeType": "image/png",
+                  "data": "iVBORw0KGgo="
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

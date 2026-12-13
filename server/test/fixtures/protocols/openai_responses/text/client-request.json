@@ -1,0 +1,11 @@
+{
+  "model": "svc-public",
+  "instructions": "You are a careful assistant.",
+  "input": [
+    {
+      "role": "user",
+      "content": "Hello"
+    }
+  ],
+  "store": false
+}

@@ -1,0 +1,21 @@
+[
+  {
+    "functionCall": {
+      "id": "g1",
+      "name": "get_weather",
+      "args": {
+        "city": "Zürich"
+      }
+    },
+    "thoughtSignature": "R09MREVOQ0FMTA=="
+  },
+  {
+    "functionCall": {
+      "id": "g2",
+      "name": "get_weather",
+      "args": {
+        "city": "Kyoto"
+      }
+    }
+  }
+]

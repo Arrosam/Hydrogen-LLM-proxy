@@ -1,0 +1,13 @@
+{
+  "model": "svc-public",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a careful assistant."
+    },
+    {
+      "role": "user",
+      "content": "Hello"
+    }
+  ]
+}

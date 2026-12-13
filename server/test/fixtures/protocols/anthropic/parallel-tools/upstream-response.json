@@ -1,0 +1,30 @@
+{
+  "id": "msg_golden",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-upstream-model-m1",
+  "content": [
+    {
+      "type": "tool_use",
+      "id": "toolu_G1",
+      "name": "get_weather",
+      "input": {
+        "city": "Zürich"
+      }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_G2",
+      "name": "get_weather",
+      "input": {
+        "city": "Kyoto"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 7
+  }
+}

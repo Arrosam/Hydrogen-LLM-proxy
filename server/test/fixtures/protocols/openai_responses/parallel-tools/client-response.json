@@ -1,0 +1,12 @@
+{
+  "output": [
+    {
+      "type": "function_call",
+      "name": "get_weather"
+    },
+    {
+      "type": "function_call",
+      "name": "get_weather"
+    }
+  ]
+}

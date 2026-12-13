@@ -1,0 +1,14 @@
+{
+  "model": "svc-public",
+  "max_tokens": 2048,
+  "thinking": {
+    "type": "enabled",
+    "budget_tokens": 1024
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Think."
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "id": "chatcmpl-golden",
+  "object": "chat.completion",
+  "created": 1,
+  "model": "chat-upstream-model-c1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Done.",
+        "reasoning_content": "Let me reason.",
+        "reasoning_details": [
+          {
+            "type": "reasoning.text",
+            "text": "Let me reason.",
+            "signature": "RAWGOLDENDETAILSIG",
+            "format": "anthropic-claude-v1",
+            "index": 0
+          },
+          {
+            "type": "reasoning.encrypted",
+            "data": "RAWGOLDENENCRYPTED",
+            "format": "openai-responses-v1",
+            "index": 1
+          }
+        ]
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 12,
+    "completion_tokens": 7,
+    "total_tokens": 19
+  }
+}

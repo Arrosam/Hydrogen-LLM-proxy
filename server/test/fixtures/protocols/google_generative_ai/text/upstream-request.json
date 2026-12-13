@@ -1,0 +1,19 @@
+{
+  "systemInstruction": {
+    "parts": [
+      {
+        "text": "You are a careful assistant."
+      }
+    ]
+  },
+  "contents": [
+    {
+      "role": "user",
+      "parts": [
+        {
+          "text": "Hello"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "name": "get_weather"
+        }
+      ]
+    }
+  ]
+}

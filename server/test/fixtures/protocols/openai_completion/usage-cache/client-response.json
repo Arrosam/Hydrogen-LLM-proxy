@@ -1,0 +1,10 @@
+{
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 3,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 100
+    }
+  }
+}

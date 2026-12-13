@@ -1,0 +1,9 @@
+{
+  "model": "svc-public",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Think."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "messages": [
+    {
+      "role": "system"
+    },
+    {
+      "role": "user",
+      "content": "Hello"
+    }
+  ]
+}

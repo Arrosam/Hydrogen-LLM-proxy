@@ -1,0 +1,6 @@
+{
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "store": false
+}

@@ -1,0 +1,17 @@
+[
+  {
+    "type": "reasoning",
+    "id": "rs_GOLDEN1",
+    "summary": [
+      {
+        "type": "summary_text",
+        "text": "Let me reason."
+      }
+    ],
+    "encrypted_content": "RAWGOLDENRESPENC"
+  },
+  {
+    "type": "message",
+    "id": "msg_G1"
+  }
+]

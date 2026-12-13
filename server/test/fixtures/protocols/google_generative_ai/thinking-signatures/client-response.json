@@ -1,0 +1,19 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "thought": true,
+            "text": "Let me reason.",
+            "thoughtSignature": "<carrier>"
+          },
+          {
+            "text": "Done.",
+            "thoughtSignature": "<carrier>"
+          }
+        ]
+      }
+    }
+  ]
+}
