@@ -377,11 +377,13 @@ export function stripStaleReasoning(messages: Message[], opts: { keepToolTurns?:
  * carries reasoning as a sibling field of the content (`reasoning_content`), so
  * parsing one yields `[text, reasoning]` — rendered verbatim that is an invalid
  * Anthropic message. A stable partition, so content that is already in the right
- * order (anything parsed from Anthropic itself) comes back untouched.
+ * order (anything parsed from Anthropic itself) comes back untouched. A message
+ * with a bound part is never moved: after projection a binding means the part
+ * is owned, and owned messages keep their native block order (ARCH §4.2 step 7).
  */
 export function orderReasoningFirst(messages: Message[]): Message[] {
   return messages.map((m) => {
-    if (m.anthropic || m.role !== "assistant" || !m.content.some((p) => p.type === "reasoning")) return m;
+    if (m.anthropic || m.role !== "assistant" || m.content.some(hasBinding) || !m.content.some((p) => p.type === "reasoning")) return m;
     return {
       ...m,
       content: [
@@ -393,6 +395,11 @@ export function orderReasoningFirst(messages: Message[]): Message[] {
 }
 
 // --- generation bindings (ARCH §2.3, §2.5, §4.1 step 4) -------------------
+
+/** True when the part carries a block binding. */
+export function hasBinding(part: ContentPart): boolean {
+  return "binding" in part && part.binding !== undefined;
+}
 
 /**
  * Placeholders of a PENDING binding: replay the stream collector captured

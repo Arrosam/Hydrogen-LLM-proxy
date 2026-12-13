@@ -2,7 +2,7 @@
 // (thinking handling of other models), MIT, Copyright (c) 2025 Mario Zechner /
 // Copyright (c) 2026 Earendil Inc. Modified for Hydrogen (foreign thinking is
 // carried as unsigned thinking instead of dropped, O4). See THIRD_PARTY_NOTICES.md.
-import type { ContentPart, Message, ReasoningPart, ToolUsePart } from "../ir/content";
+import { hasBinding, type ContentPart, type Message, type ReasoningPart, type ToolUsePart } from "../ir/content";
 import type { ProjectionReport, ProjectionTarget } from "./types";
 
 /**
@@ -26,7 +26,7 @@ const FOREIGN = Object.freeze({
 
 /** True when the part is owned by the target (it kept its binding). */
 export function isOwned(part: ContentPart): boolean {
-  return "binding" in part && part.binding !== undefined;
+  return hasBinding(part);
 }
 
 /** Reasoning with nothing readable to carry. */
