@@ -259,7 +259,10 @@ class ResponsesClient extends ClientWire {
     const turn: ClientTurn = { parts: [], carriers: [] };
     for (const item of body.output ?? []) {
       if (item.type === "reasoning") {
-        const text = [...(item.summary ?? []), ...(item.content ?? [])].map((s: Json) => s.text ?? "").join("");
+        // One readable copy: Hydrogen presents the same reasoning as raw
+        // content AND as summary; joining both would double the text.
+        const readable = item.content?.length ? item.content : item.summary ?? [];
+        const text = readable.map((s: Json) => s.text ?? "").join("");
         if (text) turn.parts.push({ kind: "reasoning", text });
         if (typeof item.encrypted_content === "string") turn.carriers.push(item.encrypted_content);
       } else if (item.type === "message") {
