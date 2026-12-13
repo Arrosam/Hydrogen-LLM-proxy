@@ -126,7 +126,9 @@ export async function buildApp(c: Container): Promise<FastifyInstance> {
     logger: bestEffortLogger(c.requestLogger),
     requestGate: c.requestGate,
     videoSigningKey: cfg.sessionSecret,
-    replay: proxyReplay(cfg.masterKey),
+    // One keyring per process: the container's, shared with the catalog's
+    // producer keys. A hand-assembled container without one gets its own.
+    replay: c.replay ?? proxyReplay(cfg.masterKey),
     usage: c.usageMeter,
     activeRequests: c.activeRequests,
     streamCommitGraceMs: cfg.streamCommitGraceMs,

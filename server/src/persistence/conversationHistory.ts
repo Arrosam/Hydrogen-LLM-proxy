@@ -1,8 +1,20 @@
-import { buildRequest, buildResponse, parseRequest } from "../core/format/registry";
-import { normalizeMessages, type Message } from "../core/ir/content";
+import { buildRequest, buildResponse, parseClientRequest, type IngressReplay } from "../core/format/registry";
+import { isPendingBinding, normalizeMessages, type ContentPart, type Message } from "../core/ir/content";
+import { ZERO_USAGE } from "../core/ir/usage";
 
 export type HistoryItem = Record<string, unknown>;
-const CANONICAL = "__hydrogenCanonicalMessages";
+
+/** Data class of the private conversation history (ARCH §9.1). */
+export const CONVERSATION_HISTORY = Object.freeze({
+  /** Private item field holding the canonical snapshot; never public, never client-supplied. */
+  CANONICAL_FIELD: "__hydrogenCanonicalMessages",
+  /** Reasoning fields deleted by O5; without a v2 binding they prove nothing (D3). */
+  LEGACY_REASONING_FIELDS: Object.freeze(["origin", "signature", "itemId", "redacted"] as const),
+  /** Placeholder model/service/id of the internal renders below; never public. */
+  RENDER_NAME: "history",
+});
+const CANONICAL = CONVERSATION_HISTORY.CANONICAL_FIELD;
+const RENDER_NAME = CONVERSATION_HISTORY.RENDER_NAME;
 
 /**
  * Serialized-size ceiling for one conversation's replayed history, in bytes.
@@ -14,17 +26,40 @@ const CANONICAL = "__hydrogenCanonicalMessages";
  */
 export const MAX_HISTORY_CONTEXT_BYTES = 25 * 1024 * 1024;
 
+/** History content wrapped in a Responses response: reuses the client renderer
+ * and the public call handles of the delivery boundary (registry.buildResponse). */
+function historyResponse(content: ContentPart[]) {
+  return buildResponse("openai_responses", { id: RENDER_NAME, model: RENDER_NAME, created: 0, content, stopReason: "stop", usage: { ...ZERO_USAGE } });
+}
+
+/** The generation turn a part is bound to (none for unbound or pending parts). */
+function boundTurn(part: ContentPart): string | undefined {
+  return "binding" in part && part.binding && !isPendingBinding(part.binding) ? part.binding.turn : undefined;
+}
+
+/** A part as public wire items may show it: no binding and no legacy replay
+ * field, so no native id, signature or encrypted byte reaches a public read. */
+function publicPart(part: ContentPart): ContentPart {
+  if (!("binding" in part) || !part.binding) return part;
+  const shown: Record<string, unknown> = { ...part };
+  delete shown.binding;
+  for (const field of CONVERSATION_HISTORY.LEGACY_REASONING_FIELDS) delete shown[field];
+  return shown as unknown as ContentPart;
+}
+
 /** Public wire items are a presentation, never the source of truth for replay.
- * The private snapshot retains opaque reasoning signatures and redacted parts. */
+ * The private snapshot retains each part with its binding (ARCH §9.1). */
 export function historyItems(messages: Message[]): HistoryItem[] {
   return messages.flatMap(message => {
+    const { source: _source, ...shownMessage } = message;
     const items: HistoryItem[] = message.content.flatMap(part => {
       const snapshot: Message = { ...message, content: [structuredClone(part)] };
+      const shown = publicPart(part);
       let wire: HistoryItem[];
-      if (part.type === "reasoning") {
-        wire = buildResponse("openai_responses", { id: "history", model: "history", created: 0, content: [part], stopReason: "stop", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } }).renderSelf("history").output as HistoryItem[];
+      if (shown.type === "reasoning") {
+        wire = historyResponse([shown]).renderSelf(RENDER_NAME).output as HistoryItem[];
       } else {
-        try { wire = buildRequest("openai_responses", { requestedService: "history", messages: [snapshot], params: {}, stream: false }).render({ upstreamModel: "history" }).input as HistoryItem[]; }
+        try { wire = buildRequest("openai_responses", { requestedService: RENDER_NAME, messages: [{ ...shownMessage, content: [shown] }], params: {}, stream: false }).render({ upstreamModel: RENDER_NAME }).input as HistoryItem[]; }
         catch { wire = []; } // A foreign opaque/file handle is still replayable canonically.
       }
       if (!wire.length) wire = [{ type: "message", role: message.role, content: [] }];
@@ -42,11 +77,68 @@ export function publicHistoryItem(item: HistoryItem): HistoryItem {
   delete result[CANONICAL];
   return result;
 }
-export function historyMessages(items: HistoryItem[]): Message[] {
+
+/** A history with its legacy replay fields removed, plus what changed. */
+export interface LegacyFreeHistory {
+  messages: Message[];
+  rewritten: number;
+  removed: number;
+}
+
+/** A reasoning part without a v2 binding: its legacy fields prove nothing. */
+function unboundReasoning(part: ContentPart): part is Extract<ContentPart, { type: "reasoning" }> {
+  return part.type === "reasoning" && !part.binding;
+}
+
+function hasLegacyField(part: object): boolean {
+  return CONVERSATION_HISTORY.LEGACY_REASONING_FIELDS.some(field => Object.hasOwn(part, field));
+}
+
+/**
+ * The D3 rule (ARCH §9.1 step 2): every reasoning part without a v2 binding
+ * loses `origin`, `signature`, `itemId` and `redacted`; a redacted or empty one
+ * is removed, any other becomes `{type:"reasoning", text}`. No `source` is
+ * invented and every other field stays untouched. Bound (v2) parts are never
+ * changed, so the rule is idempotent and safe on rows written by any version,
+ * including rows written during a rollback after the migration marker was set
+ * (they are normalized on load and on the next write). A message emptied only
+ * by removals is dropped with them. Returns the input array itself when
+ * nothing changed.
+ */
+export function withoutLegacyReplay(messages: Message[]): LegacyFreeHistory {
+  let rewritten = 0, removed = 0;
+  const result = messages.flatMap(message => {
+    let changed = false;
+    const content = message.content.flatMap((part): ContentPart[] => {
+      if (!unboundReasoning(part)) return [part];
+      if (part.redacted || !part.text) { removed++; changed = true; return []; }
+      if (!hasLegacyField(part)) return [part];
+      rewritten++; changed = true;
+      return [{ type: "reasoning", text: part.text }];
+    });
+    if (!changed) return [message];
+    return content.length ? [{ ...message, content }] : [];
+  });
+  return { messages: rewritten || removed ? result : messages, rewritten, removed };
+}
+
+/** Trusted, scoped private history as continuation input: legacy fields of
+ * rows without v2 proof become text once (ARCH §9.1, D3). */
+export function trustedHistory(messages: Message[]): Message[] {
+  return withoutLegacyReplay(messages).messages;
+}
+
+/**
+ * Canonical history of conversation items. Private snapshots are trusted
+ * (they were written by this server under the owning key); public items a
+ * client appended are parsed like client input, so their carriers restore only
+ * under `replay` (the authenticated client binding) and never otherwise.
+ */
+export function historyMessages(items: HistoryItem[], replay?: IngressReplay): Message[] {
   const messages: Message[] = [];
   let legacy: HistoryItem[] = [];
   const flush = () => {
-    if (legacy.length) messages.push(...parseRequest("openai_responses", { model: "history", input: legacy }).messages);
+    if (legacy.length) messages.push(...parseClientRequest("openai_responses", { model: RENDER_NAME, input: legacy }, undefined, replay).request.messages);
     legacy = [];
   };
   for (const item of items) {
@@ -54,8 +146,34 @@ export function historyMessages(items: HistoryItem[]): Message[] {
     else legacy.push(item);
   }
   flush();
-  return normalizeMessages(messages);
+  return normalizeMessages(trustedHistory(messages));
 }
+
+/** History as stored after a turn: each client call keeps the public handle its
+ * client was shown (its native id stays in the binding), exactly as a sealed
+ * carrier restores it, so a continuation's results match and projection
+ * restores the native id only for the exact owner (ARCH §5, §6.4). */
+export function storedHistory(messages: Message[]): Message[] {
+  return messages.map(message => message.role === "assistant" ? { ...message, content: historyResponse(message.content).content } : message);
+}
+
+/**
+ * New client input without the generations the scoped history already retains
+ * (ARCH §9.1): an echoed authenticated generation is not added a second time.
+ * Only bound parts are compared, by their random generation turn; unbound
+ * client content is never matched by text.
+ */
+export function withoutRetainedGenerations(history: Message[], input: Message[]): Message[] {
+  const retained = new Set(history.flatMap(message => message.content.flatMap(part => boundTurn(part) ?? [])));
+  if (!retained.size) return input;
+  return input.flatMap(message => {
+    if (message.role !== "assistant") return [message];
+    const content = message.content.filter(part => !retained.has(boundTurn(part) ?? ""));
+    if (content.length === message.content.length) return [message];
+    return content.length ? [{ ...message, content }] : [];
+  });
+}
+
 export function hasPrivateHistoryField(item: HistoryItem): boolean {
   return Object.prototype.hasOwnProperty.call(item, CANONICAL);
 }
