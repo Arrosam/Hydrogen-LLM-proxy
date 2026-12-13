@@ -1,3 +1,7 @@
+// Adapted from @earendil-works/pi-ai@1.5.2 dist/api/google-generative-ai.js (buffered use of the stream
+// loop's chunk -> event rules, via ./stream) and dist/api/google-shared.js (mapStopReason)
+// (MIT, Copyright (c) 2025 Mario Zechner; Copyright (c) 2026 Earendil Inc.). Modified for Hydrogen.
+// See THIRD_PARTY_NOTICES.md.
 import { isPendingBinding, type BoundPart, type ContentPart } from "../../ir/content";
 import { Response, type RenderOptions } from "../../ir/response";
 import { collectEvents, type StreamEvent } from "../../ir/stream";
