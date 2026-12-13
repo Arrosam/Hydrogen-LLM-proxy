@@ -1,12 +1,15 @@
 import type { ProviderFailure } from "../upstream/providerError";
 import { StringDecoder } from "node:string_decoder";
-import type { ContentPart, ReasoningPart, StopReason, TextPart, ToolUsePart } from "./content";
+import {
+  generationBinding, groupedReplay, isUpstreamOutput, replayBinding, withoutBinding,
+  type BindablePart, type ContentPart, type ReasoningPart, type StopReason, type TextPart, type ToolUsePart,
+} from "./content";
 import type { Usage } from "./usage";
 import type { ThinkingFormat } from "./thinkingFormat";
 import { genId, nowSeconds } from "../../util/ids";
 import { num, safeJsonParse } from "../format/wire";
 import type { Family } from "./params";
-import type { PartReplay } from "./producer";
+import type { AssistantSource, BlockBinding, PartReplay } from "./producer";
 import type { ClientReplaySealer } from "../envelope/types";
 import { MAX_SSE_FRAME_BYTES, MalformedStreamError, parseToolArguments, UpstreamStreamError } from "./toolArguments";
 
@@ -44,8 +47,9 @@ export type StreamEvent =
   /** `replay`: a signature that arrives with the block's close (ARCH §2.5). */
   | { type: "text_stop"; index: number; replay?: PartReplay }
   | { type: "citations_delta"; index: number; citation: unknown }
-  /** A completed provider-native block; a repeated index replaces that block. */
-  | { type: "content_part"; index?: number; part: ContentPart }
+  /** A completed provider-native block; a repeated index replaces that block.
+   * `replay`: the block's typed private fields (e.g. `anthropic_native`). */
+  | { type: "content_part"; index?: number; part: ContentPart; replay?: PartReplay }
   | { type: "logprobs"; value: Record<string, unknown> }
   /** Optional boundaries around reasoning deltas. Responses providers use these
    * to preserve the opaque item id/encrypted payload needed for stateless replay;
@@ -92,6 +96,9 @@ export interface StreamContext {
   /** Generation-scoped writer of sealed client carriers (ARCH §6.3, §6.7).
    * Absent (bench/internal, no client token) = no private bytes on output. */
   sealer?: ClientReplaySealer;
+  /** Generation-scoped block accumulator that binds finalized blocks for
+   * `sealer` (ARCH §2.5, §6.3). Absent with `sealer` absent: no sealing. */
+  blocks?: BlockAccumulator;
 }
 
 // --- generic SSE frame parser -------------------------------------------
@@ -287,9 +294,412 @@ export interface ResponseData {
  * means an execution layer can never run a call the model was still writing.
  */
 export function pruneTruncatedToolCalls(content: ContentPart[], stopReason: StopReason): ContentPart[] {
-  if (stopReason !== "length") return content;
-  const kept = content.filter((p) => p.type !== "tool_use");
+  const kept = content.filter((p) => !isTruncatedToolCall(p, stopReason));
   return kept.length === content.length ? content : kept;
+}
+
+/** True for a tool call a length stop leaves unfinished (see above). */
+function isTruncatedToolCall(part: ContentPart, stopReason: StopReason): boolean {
+  return stopReason === "length" && part.type === "tool_use";
+}
+
+/** A reasoning block with no text, signature, redaction or replay carries
+ * nothing the client could replay. A present (even empty) signature is data. */
+function isEmptyReasoning(part: ContentPart): boolean {
+  return part.type === "reasoning" && !part.text && part.signature === undefined && !part.redacted &&
+    part.binding?.replay === undefined;
+}
+
+/** Whether an event's boundary marks Anthropic redacted thinking, by replay or
+ * by the pre-rewrite flag (coexisting until card C13). */
+export function isRedactedEvent(ev: Extract<StreamEvent, { type: "reasoning_start" | "reasoning_stop" }>): boolean {
+  return ev.redacted === true || ev.replay?.kind === "anthropic_redacted";
+}
+
+/** What a drained stream amounts to. */
+export interface CollectedStream {
+  data: ResponseData;
+  incomplete: boolean;
+  failure?: ProviderFailure;
+  error?: string;
+}
+
+/** One finalized block: a snapshot of the part without any binding, its
+ * combined replay and its stable first-seen ordinal. */
+interface ClosedBlock {
+  ordinal: number;
+  part: BindablePart;
+  replay?: PartReplay;
+}
+
+type ContentSlot = { part: ContentPart; index?: number; ordinal: number; closed?: boolean };
+type ToolState = { part: ToolUsePart; args: string[]; family?: Family; slot: ContentSlot };
+
+/**
+ * The block assembly shared by the buffered collector and live relay
+ * ({@link BlockAccumulator}, ARCH §2.5). {@link push} applies one event and
+ * returns the blocks it finalized. {@link finish} closes what is still open and
+ * {@link result} yields the complete response plus the ordinals retained after
+ * finish-time pruning (the end record's membership, ARCH §6.3).
+ *
+ * Assembly keeps every block in first-seen order, the rule DSH's shared
+ * `BlockAssembler` enforces: a buffered response must contain the same block
+ * sequence the streaming wire showed the client. Explicit provider block indexes
+ * share one namespace, so a block that arrives complete (native opaque content)
+ * is placed back at its provider position instead of being appended. Replay
+ * fragments combine at their own block (early item id plus late encrypted
+ * content) and never overwrite a sibling.
+ */
+class BlockAssembler {
+  private id = genId("msg");
+  private model = "";
+  private created = nowSeconds();
+  private stopReason: StopReason = null;
+  private usage: Usage | undefined;
+  private logprobs: Record<string, unknown> | undefined;
+  private anthropic: Record<string, unknown> | undefined;
+  private incomplete = true;
+  private failure: ProviderFailure | undefined;
+  private error: string | undefined;
+  private finished = false;
+  private nextOrdinal = 0;
+  private readonly slots: ContentSlot[] = [];
+  private readonly indexed = new Map<number, ContentSlot>();
+  private readonly slotOf = new Map<ContentPart, ContentSlot>();
+  private currentText: TextPart | undefined;
+  private currentReasoning: ReasoningPart | undefined;
+  private reasoningOpen = false;
+  private readonly reasoningByIndex = new Map<number, ReasoningPart>();
+  private readonly toolByIndex = new Map<number, ToolState>();
+  /** Codec group key -> ordinal of the group's first closed member. */
+  private readonly groups = new Map<number, number>();
+  // Server-tool calls stay addressable by id: the result half replaces the call
+  // block IN PLACE, so the pair keeps the position the provider streamed it at.
+  // A result-only call never had a visible call block, so it has no slot.
+  private readonly serverCalls = new Map<string, { event: Extract<StreamEvent, { type: "server_tool_start" }>; slot?: ContentSlot }>();
+
+  // Reserve positions at block start, then mutate the part as deltas arrive.
+  // Native opaque blocks may arrive only when complete: their shared provider
+  // index restores their place without hoisting all tools/reasoning before text.
+  private put(part: ContentPart, index?: number, completed = false): ContentSlot {
+    const existing = index == null ? undefined : this.indexed.get(index);
+    if (existing) { this.replace(existing, part); return existing; }
+    const slot: ContentSlot = { part, ordinal: this.nextOrdinal++, ...(index != null ? { index } : {}) };
+    const next = completed && index != null ? this.slots.findIndex(s => s.index != null && s.index > index) : -1;
+    if (next < 0) this.slots.push(slot);
+    else this.slots.splice(next, 0, slot);
+    if (index != null) this.indexed.set(index, slot);
+    this.slotOf.set(part, slot);
+    return slot;
+  }
+
+  private replace(slot: ContentSlot, part: ContentPart): void {
+    this.slotOf.delete(slot.part);
+    slot.part = part;
+    this.slotOf.set(part, slot);
+  }
+
+  private textAt(index: number): TextPart {
+    const part = this.indexed.get(index)?.part;
+    if (part?.type === "text") return part;
+    const text: TextPart = { type: "text", text: "" };
+    this.put(text, index);
+    return text;
+  }
+
+  private reasoningAt(index?: number): ReasoningPart {
+    let part = index == null ? this.currentReasoning : this.reasoningByIndex.get(index);
+    if (!part) {
+      part = { type: "reasoning", text: "" };
+      this.put(part, index);
+      if (index != null) this.reasoningByIndex.set(index, part);
+    }
+    return part;
+  }
+
+  /** Signatures, redacted payloads, encrypted item ids and origins are the
+   * provider-private replay data; either boundary event may carry them. */
+  private reasoningMetadata(part: ReasoningPart, ev: Extract<StreamEvent, { type: "reasoning_start" | "reasoning_stop" }>): void {
+    if (ev.id !== undefined) part.itemId = ev.id;
+    if (ev.origin !== undefined) part.origin = ev.origin;
+    if (ev.signature !== undefined) part.signature = ev.signature;
+    if (ev.redacted !== undefined) part.redacted = ev.redacted;
+    this.attach(part, ev.replay);
+  }
+
+  private attach(part: ContentPart | undefined, replay: PartReplay | undefined): void {
+    if (part && replay && isUpstreamOutput(part)) part.binding = replayBinding(part.binding, replay);
+  }
+
+  private closeTextAndReasoning(): void {
+    this.currentText = undefined;
+    if (!this.reasoningOpen) this.currentReasoning = undefined;
+  }
+
+  /** Arguments of a call: strict once a clean finish proves them complete,
+   * otherwise kept as far as they parse. The raw text is kept only when
+   * re-serializing the parsed value would change it (DSH keeps raw JSON
+   * argument strings end to end); the producing family rides on `tool_start`. */
+  private resolveArguments(state: ToolState, strict: boolean): void {
+    const args = state.args.join("");
+    state.part.input = strict ? parseToolArguments(args === "" ? undefined : args) : safeJsonParse(args || "{}");
+    if (state.family !== undefined && args !== "" && args !== JSON.stringify(state.part.input)) {
+      state.part.argumentsText = args;
+      state.part.argumentsOrigin = state.family;
+    }
+  }
+
+  /** Snapshot the slot's block as finalized; a repeated close re-snapshots. */
+  private close(slot: ContentSlot | undefined): ClosedBlock[] {
+    if (!slot || !isUpstreamOutput(slot.part)) return [];
+    slot.closed = true;
+    const replay = slot.part.binding?.replay;
+    const grouped = replay && groupedReplay(replay, slot.ordinal, this.groups);
+    return [{ ordinal: slot.ordinal, part: withoutBinding(structuredClone(slot.part)), ...(grouped ? { replay: grouped } : {}) }];
+  }
+
+  /** Apply one canonical event; returns the blocks it finalized. */
+  push(ev: StreamEvent): ClosedBlock[] {
+    switch (ev.type) {
+      case "start":
+        this.id = ev.id || this.id;
+        this.model = ev.model || this.model;
+        this.created = ev.created || this.created;
+        if (ev.anthropic) this.anthropic = { ...this.anthropic, ...ev.anthropic };
+        if (ev.usage) this.usage = { ...ev.usage, incomplete: true };
+        else if (ev.inputTokens != null || ev.cachedInputTokens != null || ev.cacheCreationInputTokens != null) {
+          this.usage = { promptTokens: ev.inputTokens ?? 0, completionTokens: 0, totalTokens: ev.inputTokens ?? 0,
+            ...(ev.cachedInputTokens != null ? { cachedInputTokens: ev.cachedInputTokens } : {}),
+            ...(ev.cacheCreationInputTokens != null ? { cacheCreationInputTokens: ev.cacheCreationInputTokens } : {}), incomplete: true };
+        }
+        return [];
+      case "server_tool_start": {
+        this.closeTextAndReasoning();
+        const slot = ev.resultOnly ? undefined : this.put({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input, serverTool: true });
+        this.serverCalls.set(ev.id, { event: ev, ...(slot ? { slot } : {}) });
+        return [];
+      }
+      case "server_tool_result": {
+        this.closeTextAndReasoning();
+        const call = this.serverCalls.get(ev.id);
+        this.serverCalls.delete(ev.id);
+        const part: ContentPart = { type: "server_tool_result", family: ev.family ?? call?.event.family ?? "anthropic",
+          id: ev.id, name: ev.name || call?.event.name || "server_tool", input: call?.event.input ?? {}, blockType: ev.blockType, content: ev.content,
+          ...(ev.errorCode !== undefined ? { errorCode: ev.errorCode } : {}), ...(ev.notExecuted ? { notExecuted: true } : {}),
+          ...(ev.resultOnly || call?.event.resultOnly ? { resultOnly: true } : {}) };
+        if (call?.slot) this.replace(call.slot, part);
+        else this.put(part);
+        return [];
+      }
+      case "content_part": {
+        this.closeTextAndReasoning();
+        const part = withoutBinding(ev.part);
+        this.attach(part, ev.replay);
+        return this.close(this.put(part, ev.index, true));
+      }
+      case "logprobs":
+        this.logprobs ??= {};
+        for (const [key, value] of Object.entries(ev.value)) {
+          this.logprobs[key] = Array.isArray(value) ? [...(Array.isArray(this.logprobs[key]) ? this.logprobs[key] as unknown[] : []), ...value] : value;
+        }
+        return [];
+      case "text_start": {
+        this.closeTextAndReasoning();
+        const part: TextPart = { ...(ev.part ? withoutBinding(ev.part) : {}), type: "text", text: ev.part?.text ?? "",
+          ...(ev.part?.citations ? { citations: [...ev.part.citations] } : {}) };
+        this.put(part, ev.index);
+        return [];
+      }
+      case "text_delta":
+        if (!this.reasoningOpen) this.currentReasoning = undefined;
+        if (ev.index != null) {
+          this.currentText = undefined;
+          this.textAt(ev.index).text += ev.text;
+        } else if (ev.text) {
+          if (!this.currentText) {
+            this.currentText = { type: "text", text: "" };
+            this.put(this.currentText);
+          }
+          this.currentText.text += ev.text;
+        }
+        return [];
+      case "text_stop": {
+        this.currentText = undefined;
+        const slot = this.indexed.get(ev.index);
+        if (slot?.part.type !== "text") return [];
+        this.attach(slot.part, ev.replay);
+        return this.close(slot);
+      }
+      case "citations_delta": {
+        this.closeTextAndReasoning();
+        const part = this.textAt(ev.index);
+        (part.citations ??= []).push(ev.citation);
+        return [];
+      }
+      case "reasoning_start": {
+        this.currentText = undefined;
+        this.currentReasoning = { type: "reasoning", text: "" };
+        this.reasoningOpen = true;
+        // A redacted block carries its whole opaque payload here and streams no
+        // deltas; recording it at `start` is the only chance to keep it, and the
+        // block keeps its start position.
+        this.reasoningMetadata(this.currentReasoning, ev);
+        this.put(this.currentReasoning, ev.index);
+        if (ev.index != null) this.reasoningByIndex.set(ev.index, this.currentReasoning);
+        return [];
+      }
+      case "reasoning_delta": {
+        this.currentText = undefined;
+        const part = this.reasoningAt(ev.index);
+        part.text += ev.text;
+        if (ev.index == null) this.currentReasoning = part;
+        return [];
+      }
+      case "reasoning_stop": {
+        this.currentText = undefined;
+        const part = this.reasoningAt(ev.index);
+        this.reasoningMetadata(part, ev);
+        if (part === this.currentReasoning) { this.currentReasoning = undefined; this.reasoningOpen = false; }
+        return isEmptyReasoning(part) ? [] : this.close(this.slotOf.get(part));
+      }
+      case "tool_start": {
+        this.closeTextAndReasoning();
+        const part: ToolUsePart = { type: "tool_use", id: ev.id, name: ev.name, input: {},
+          ...(ev.anthropic ? { anthropic: ev.anthropic } : {}) };
+        this.attach(part, ev.replay);
+        const slot = this.put(part, ev.index);
+        this.toolByIndex.set(ev.index, { part, args: [], slot, ...(ev.family ? { family: ev.family } : {}) });
+        return [];
+      }
+      case "tool_args_delta": {
+        const tool = this.toolByIndex.get(ev.index);
+        if (tool) tool.args.push(ev.delta);
+        return [];
+      }
+      case "tool_stop": {
+        // Final arguments are resolved once the finish reason is known; the
+        // closed snapshot carries them as far as they parse.
+        const tool = this.toolByIndex.get(ev.index);
+        if (!tool) return [];
+        this.attach(tool.part, ev.replay);
+        this.resolveArguments(tool, false);
+        return this.close(tool.slot);
+      }
+      case "finish":
+        this.stopReason = ev.stopReason;
+        // Usage is cumulative (DSH keeps a running snapshot across the stream):
+        // the terminal object wins per field, but a counter it omits -- cache
+        // reads on some gateways -- keeps the value the stream already reported.
+        // The `incomplete` marker is re-derived from the stream outcome below.
+        if (ev.usage) {
+          const { incomplete: _partial, ...settled } = this.usage ?? {};
+          this.usage = { ...settled, ...ev.usage };
+        }
+        if (ev.anthropic) this.anthropic = { ...this.anthropic, ...ev.anthropic };
+        this.incomplete = ev.incomplete === true || ev.error != null;
+        this.failure = ev.failure;
+        this.error = ev.error;
+        return [];
+      case "usage":
+        this.usage = ev.usage;
+        return [];
+    }
+  }
+
+  /** Slots that survive the one keep/drop decision over the finished turn. */
+  private retainedSlots(): ContentSlot[] {
+    return this.slots.filter(slot => !isTruncatedToolCall(slot.part, this.stopReason) && !isEmptyReasoning(slot.part));
+  }
+
+  /**
+   * Close every block still open after the stream ended and resolve final tool
+   * arguments. The one keep/drop decision: a truncated turn contributes no
+   * executable call, so its (possibly cut-off) argument text is never parsed.
+   * A clean finish validates strictly; a stream that ended without one is
+   * already reported incomplete, so its arguments are kept as far as they parse
+   * instead of masking that outcome with a JSON error. Idempotent.
+   */
+  finish(): ClosedBlock[] {
+    if (this.finished) return [];
+    this.finished = true;
+    if (this.stopReason !== "length") for (const state of this.toolByIndex.values()) this.resolveArguments(state, !this.incomplete);
+    return this.retainedSlots().filter(slot => !slot.closed).flatMap(slot => this.close(slot));
+  }
+
+  /** The complete response and the ordinals of the retained closed blocks. */
+  result(): CollectedStream & { retainedOrdinals: number[] } {
+    this.finish();
+    const retained = this.retainedSlots();
+    return {
+      data: {
+        id: this.id,
+        model: this.model,
+        created: this.created,
+        content: retained.map(slot => slot.part),
+        stopReason: this.stopReason,
+        ...(this.logprobs ? { logprobs: this.logprobs } : {}),
+        ...(this.anthropic ? { anthropic: this.anthropic } : {}),
+        usage: { ...(this.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 }), ...(this.incomplete ? { incomplete: true } : {}) },
+      },
+      incomplete: this.incomplete, failure: this.failure, error: this.error,
+      retainedOrdinals: retained.filter(slot => slot.closed).map(slot => slot.ordinal),
+    };
+  }
+}
+
+/** A finalized block with the binding execution gave it (ARCH §6.3, §6.7). */
+export interface BoundBlock {
+  part: BindablePart;
+  binding: BlockBinding;
+}
+
+/** Execution's binding for one finalized block: `ordinal` is the block's
+ * stable first-seen ordinal in this generation, `replay` its combined native
+ * replay. Undefined = the block is not sealed. */
+export type BindBlock = (ordinal: number, part: BindablePart, replay?: PartReplay) => BlockBinding | undefined;
+
+/** The binder of ONE generation: the actual producer and turn, the
+ * accumulator's ordinal, and replay only when it belongs to the producer. */
+export function generationBinder(source: AssistantSource, turn: string): BindBlock {
+  return (ordinal, part, replay) => generationBinding(part, replay, source, turn, ordinal);
+}
+
+/**
+ * The ONE block accumulator a live client serializer uses (ARCH §2.5, §6.3).
+ * Execution creates one per generation with its binder and hands it over in
+ * {@link StreamContext.blocks}; a serializer feeds it every canonical event and
+ * passes each returned block to `sealer.closeBlock(part, binding)`. Serializers
+ * never compute ordinals or turns. Assembly is the same as the buffered
+ * collector's, so live and buffered delivery seal the same blocks.
+ */
+export class BlockAccumulator {
+  private readonly assembler = new BlockAssembler();
+
+  constructor(private readonly bind: BindBlock) {}
+
+  /** Apply one event; returns the blocks it finalized (text_stop,
+   * reasoning_stop, tool_stop, content_part; `finish` also closes every block
+   * still open), in order. Usually zero or one. */
+  accept(ev: StreamEvent): BoundBlock[] {
+    const closed = this.assembler.push(ev);
+    if (ev.type === "finish") closed.push(...this.assembler.finish());
+    return closed.flatMap(block => {
+      const binding = this.bind(block.ordinal, block.part, block.replay);
+      return binding ? [{ part: block.part, binding }] : [];
+    });
+  }
+
+  /** Ordinals of the blocks retained after finish-time pruning, for
+   * `sealer.finish`. Call only after a successful `finish` event. */
+  retainedOrdinals(): number[] {
+    return this.assembler.result().retainedOrdinals;
+  }
+}
+
+/** The response part of an assembler's result. */
+function collected(assembler: BlockAssembler): CollectedStream {
+  const { retainedOrdinals: _ordinals, ...rest } = assembler.result();
+  return rest;
 }
 
 /**
@@ -297,259 +707,29 @@ export function pruneTruncatedToolCalls(content: ContentPart[], stopReason: Stop
  * upstream call as a stream but consume it inside the proxy: Micro Agent stages
  * buffer their outputs for routing; streaming the upstream still captures
  * reasoning from providers that only emit it on streams, and avoids idle
- * non-streaming timeouts during long thinking.
- *
- * Assembly keeps every block in first-seen order, the rule DSH's shared
- * `BlockAssembler` enforces: a buffered response must contain the same block
- * sequence the streaming wire showed the client. Explicit provider block indexes
- * share one namespace, so a block that arrives complete (native opaque content)
- * is placed back at its provider position instead of being appended.
+ * non-streaming timeouts during long thinking. Replay stays pending on its
+ * parts until execution stamps the generation (`Response.withSource`).
  */
-export async function collectStream(
-  events: AsyncGenerator<StreamEvent>,
-): Promise<{ data: ResponseData; incomplete: boolean; failure?: ProviderFailure; error?: string }> {
-  let id = genId("msg");
-  let model = "";
-  let created = nowSeconds();
-  let stopReason: StopReason = null;
-  let usage: Usage | undefined;
-  let logprobs: Record<string, unknown> | undefined;
-  let anthropic: Record<string, unknown> | undefined;
-  let incomplete = true;
-  let failure: ProviderFailure | undefined;
-  let error: string | undefined;
-  type ContentSlot = { part: ContentPart; index?: number };
-  const slots: ContentSlot[] = [];
-  const indexed = new Map<number, ContentSlot>();
-  let currentText: TextPart | undefined;
-  let currentReasoning: ReasoningPart | undefined;
-  let reasoningOpen = false;
-  const reasoningByIndex = new Map<number, ReasoningPart>();
-  const toolByIndex = new Map<number, { part: ToolUsePart; args: string[]; family?: Family }>();
-  // Server-tool calls stay addressable by id: the result half replaces the call
-  // block IN PLACE, so the pair keeps the position the provider streamed it at.
-  // A result-only call never had a visible call block, so it has no slot.
-  const serverCalls = new Map<string, { event: Extract<StreamEvent, { type: "server_tool_start" }>; slot?: ContentSlot }>();
+export async function collectStream(events: AsyncIterable<StreamEvent>): Promise<CollectedStream> {
+  const assembler = new BlockAssembler();
+  for await (const ev of events) assembler.push(ev);
+  return collected(assembler);
+}
 
-  // Reserve positions at block start, then mutate the part as deltas arrive.
-  // Native opaque blocks may arrive only when complete: their shared provider
-  // index restores their place without hoisting all tools/reasoning before text.
-  const put = (part: ContentPart, index?: number, completed = false): ContentSlot => {
-    const existing = index == null ? undefined : indexed.get(index);
-    if (existing) { existing.part = part; return existing; }
-    const slot: ContentSlot = { part, ...(index != null ? { index } : {}) };
-    const next = completed && index != null ? slots.findIndex(s => s.index != null && s.index > index) : -1;
-    if (next < 0) slots.push(slot);
-    else slots.splice(next, 0, slot);
-    if (index != null) indexed.set(index, slot);
-    return slot;
-  };
-  const textAt = (index: number): TextPart => {
-    const part = indexed.get(index)?.part;
-    if (part?.type === "text") return part;
-    const text: TextPart = { type: "text", text: "" };
-    put(text, index);
-    return text;
-  };
-  const reasoningAt = (index?: number): ReasoningPart => {
-    let part = index == null ? currentReasoning : reasoningByIndex.get(index);
-    if (!part) {
-      part = { type: "reasoning", text: "" };
-      put(part, index);
-      if (index != null) reasoningByIndex.set(index, part);
-    }
-    return part;
-  };
-  // Signatures, redacted payloads, encrypted item ids and origins are the
-  // provider-private replay data; either boundary event may carry them.
-  const reasoningMetadata = (part: ReasoningPart, ev: Extract<StreamEvent, { type: "reasoning_start" | "reasoning_stop" }>): void => {
-    if (ev.id !== undefined) part.itemId = ev.id;
-    if (ev.origin !== undefined) part.origin = ev.origin;
-    if (ev.signature !== undefined) part.signature = ev.signature;
-    if (ev.redacted !== undefined) part.redacted = ev.redacted;
-  };
-  const closeTextAndReasoning = (): void => {
-    currentText = undefined;
-    if (!reasoningOpen) currentReasoning = undefined;
-  };
-
-  for await (const ev of events) {
-    switch (ev.type) {
-      case "start":
-        id = ev.id || id;
-        model = ev.model || model;
-        created = ev.created || created;
-        if (ev.anthropic) anthropic = { ...anthropic, ...ev.anthropic };
-        if (ev.usage) usage = { ...ev.usage, incomplete: true };
-        else if (ev.inputTokens != null || ev.cachedInputTokens != null || ev.cacheCreationInputTokens != null) {
-          usage = { promptTokens: ev.inputTokens ?? 0, completionTokens: 0, totalTokens: ev.inputTokens ?? 0,
-            ...(ev.cachedInputTokens != null ? { cachedInputTokens: ev.cachedInputTokens } : {}),
-            ...(ev.cacheCreationInputTokens != null ? { cacheCreationInputTokens: ev.cacheCreationInputTokens } : {}), incomplete: true };
-        }
-        break;
-      case "server_tool_start": {
-        closeTextAndReasoning();
-        const slot = ev.resultOnly ? undefined : put({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input, serverTool: true });
-        serverCalls.set(ev.id, { event: ev, ...(slot ? { slot } : {}) });
-        break;
-      }
-      case "server_tool_result": {
-        closeTextAndReasoning();
-        const call = serverCalls.get(ev.id);
-        serverCalls.delete(ev.id);
-        const part: ContentPart = { type: "server_tool_result", family: ev.family ?? call?.event.family ?? "anthropic",
-          id: ev.id, name: ev.name || call?.event.name || "server_tool", input: call?.event.input ?? {}, blockType: ev.blockType, content: ev.content,
-          ...(ev.errorCode !== undefined ? { errorCode: ev.errorCode } : {}), ...(ev.notExecuted ? { notExecuted: true } : {}),
-          ...(ev.resultOnly || call?.event.resultOnly ? { resultOnly: true } : {}) };
-        if (call?.slot) call.slot.part = part;
-        else put(part);
-        break;
-      }
-      case "content_part":
-        closeTextAndReasoning();
-        put(ev.part, ev.index, true);
-        break;
-      case "logprobs":
-        logprobs ??= {};
-        for (const [key, value] of Object.entries(ev.value)) {
-          logprobs[key] = Array.isArray(value) ? [...(Array.isArray(logprobs[key]) ? logprobs[key] as unknown[] : []), ...value] : value;
-        }
-        break;
-      case "text_start": {
-        closeTextAndReasoning();
-        const part: TextPart = { ...ev.part, type: "text", text: ev.part?.text ?? "",
-          ...(ev.part?.citations ? { citations: [...ev.part.citations] } : {}) };
-        put(part, ev.index);
-        break;
-      }
-      case "text_delta": {
-        if (!reasoningOpen) currentReasoning = undefined;
-        if (ev.index != null) {
-          currentText = undefined;
-          textAt(ev.index).text += ev.text;
-        } else if (ev.text) {
-          if (!currentText) {
-            currentText = { type: "text", text: "" };
-            put(currentText);
-          }
-          currentText.text += ev.text;
-        }
-        break;
-      }
-      case "text_stop":
-        currentText = undefined;
-        break;
-      case "citations_delta": {
-        closeTextAndReasoning();
-        const part = textAt(ev.index);
-        (part.citations ??= []).push(ev.citation);
-        break;
-      }
-      case "reasoning_start": {
-        currentText = undefined;
-        currentReasoning = { type: "reasoning", text: "" };
-        reasoningOpen = true;
-        // A redacted block carries its whole opaque payload here and streams no
-        // deltas; recording it at `start` is the only chance to keep it, and the
-        // block keeps its start position.
-        reasoningMetadata(currentReasoning, ev);
-        put(currentReasoning, ev.index);
-        if (ev.index != null) reasoningByIndex.set(ev.index, currentReasoning);
-        break;
-      }
-      case "reasoning_delta": {
-        currentText = undefined;
-        const part = reasoningAt(ev.index);
-        part.text += ev.text;
-        if (ev.index == null) currentReasoning = part;
-        break;
-      }
-      case "reasoning_stop": {
-        currentText = undefined;
-        const part = reasoningAt(ev.index);
-        reasoningMetadata(part, ev);
-        if (part === currentReasoning) { currentReasoning = undefined; reasoningOpen = false; }
-        break;
-      }
-      case "tool_start": {
-        closeTextAndReasoning();
-        const part: ToolUsePart = { type: "tool_use", id: ev.id, name: ev.name, input: {},
-          ...(ev.anthropic ? { anthropic: ev.anthropic } : {}) };
-        toolByIndex.set(ev.index, { part, args: [], ...(ev.family ? { family: ev.family } : {}) });
-        put(part, ev.index);
-        break;
-      }
-      case "tool_args_delta": {
-        const tool = toolByIndex.get(ev.index);
-        if (tool) tool.args.push(ev.delta);
-        break;
-      }
-      case "tool_stop":
-        // Final arguments are resolved once the finish reason is known.
-        break;
-      case "finish":
-        stopReason = ev.stopReason;
-        // Usage is cumulative (DSH keeps a running snapshot across the stream):
-        // the terminal object wins per field, but a counter it omits -- cache
-        // reads on some gateways -- keeps the value the stream already reported.
-        // The `incomplete` marker is re-derived from the stream outcome below.
-        if (ev.usage) {
-          const { incomplete: _partial, ...settled } = usage ?? {};
-          usage = { ...settled, ...ev.usage };
-        }
-        if (ev.anthropic) anthropic = { ...anthropic, ...ev.anthropic };
-        incomplete = ev.incomplete === true || ev.error != null;
-        failure = ev.failure;
-        error = ev.error;
-        break;
-      case "usage":
-        usage = ev.usage;
-        break;
-    }
-  }
-
-  // The one keep/drop decision: a truncated turn contributes no executable call,
-  // so its (possibly cut-off) argument text is never parsed.
-  const content = pruneTruncatedToolCalls(slots.map(slot => slot.part), stopReason);
-  if (stopReason !== "length") {
-    for (const state of toolByIndex.values()) {
-      const args = state.args.join("");
-      // A clean finish validates strictly. A stream that ended without one is
-      // already reported incomplete; its cut-off arguments are kept as far as
-      // they parse instead of masking that outcome with a JSON error.
-      state.part.input = incomplete ? safeJsonParse(args || "{}") : parseToolArguments(args === "" ? undefined : args);
-      // Keep the streamed text only when re-serializing the parsed value would
-      // change it (DSH keeps raw JSON argument strings end to end). The
-      // producing family travels on the `tool_start` event.
-      if (state.family !== undefined && args !== "" && args !== JSON.stringify(state.part.input)) {
-        state.part.argumentsText = args;
-        state.part.argumentsOrigin = state.family;
-      }
-    }
-  }
-  // A reasoning block with no text, signature or redaction carries nothing the
-  // client could replay; drop it rather than emit an empty block. A present
-  // (even empty) signature is replay data and keeps the block.
-  const kept = content.filter(part =>
-    part.type !== "reasoning" || part.text || part.signature !== undefined || part.redacted,
-  );
-
-  return {
-    data: {
-      id,
-      model,
-      created,
-      content: kept,
-      stopReason,
-      ...(logprobs ? { logprobs } : {}),
-      ...(anthropic ? { anthropic } : {}),
-      usage: { ...(usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 }), ...(incomplete ? { incomplete: true } : {}) },
-    },
-    incomplete, failure, error,
-  };
+/** Synchronous {@link collectStream} for a buffered upstream body a codec has
+ * mapped to the same canonical events it uses for streaming. */
+export function collectEvents(events: Iterable<StreamEvent>): CollectedStream {
+  const assembler = new BlockAssembler();
+  for (const ev of events) assembler.push(ev);
+  return collected(assembler);
 }
 
 // --- fabrication (complete response -> paced stream) --------------------
+
+/** A completed block as its event: replay on the event, no binding on the part. */
+function nativeBlock(index: number, part: ContentPart, replay: PartReplay | undefined): StreamEvent {
+  return { type: "content_part", index, part: withoutBinding(part), ...(replay ? { replay } : {}) };
+}
 
 /** Default token rate for fabricated streams when none is specified. */
 const DEFAULT_FABRICATE_TOKENS_PER_SEC = 2000;
@@ -608,9 +788,12 @@ export async function* fabricateStream(
   };
 
   for (const [index, p] of data.content.entries()) {
+    // Events carry replay only, on the block boundaries a live upstream uses;
+    // the generation's binding is execution's to stamp, never an event's.
+    const replay = "binding" in p ? p.binding?.replay : undefined;
     if (p.type === "text") {
       // Metadata belongs to the boundary; text/citations arrive once as deltas.
-      const { citations, ...part } = p;
+      const { citations, binding: _binding, ...part } = p;
       yield { type: "text_start", index, part: { ...part, text: "", ...(citations ? { citations: [] } : {}) } };
       for (let i = 0; i < p.text.length; i += FAKE_STREAM_CHUNK_CHARS) {
         const piece = p.text.slice(i, i + FAKE_STREAM_CHUNK_CHARS);
@@ -618,29 +801,32 @@ export async function* fabricateStream(
         await pace(piece.length);
       }
       for (const citation of citations ?? []) yield { type: "citations_delta", index, citation };
-      yield { type: "text_stop", index };
+      yield { type: "text_stop", index, ...(replay ? { replay } : {}) };
     } else if (p.type === "reasoning") {
       // The redacted flag and the opaque payload ride on both boundary events:
       // a same-family serializer needs them at `start` (the block's own wire
       // form carries the data up front) and the buffered collector reads them
       // back at either end.
+      // A redacted block's replay is announced on start (its bytes come up
+      // front); every other replay closes the block (ARCH §2.5).
       const redacted = p.redacted === true;
-      yield { type: "reasoning_start", index, id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}) };
+      const early = replay?.kind === "anthropic_redacted" ? { replay } : {};
+      yield { type: "reasoning_start", index, id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}), ...early };
       for (let i = 0; i < p.text.length; i += FAKE_STREAM_CHUNK_CHARS) {
         const piece = p.text.slice(i, i + FAKE_STREAM_CHUNK_CHARS);
         yield { type: "reasoning_delta", index, text: piece };
         await pace(piece.length);
       }
-      yield { type: "reasoning_stop", index, id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}) };
+      yield { type: "reasoning_stop", index, id: p.itemId, origin: p.origin, signature: p.signature, ...(redacted ? { redacted: true } : {}), ...(replay ? { replay } : {}) };
     } else if (p.type === "tool_use" && p.serverTool) {
-      if (p.anthropic) yield { type: "content_part", index, part: p };
+      if (p.anthropic) yield nativeBlock(index, p, replay);
       else yield { type: "server_tool_start", id: p.id, name: p.name, input: p.input };
     } else if (p.type === "tool_use") {
       yield { type: "tool_start", index, id: p.id, name: p.name, ...(p.argumentsOrigin ? { family: p.argumentsOrigin } : {}), ...(p.anthropic ? { anthropic: p.anthropic } : {}) };
       // Every wire spells tool arguments as a JSON text stream, so the verbatim
       // text is valid for the family that supplied it without re-serializing.
       yield { type: "tool_args_delta", index, delta: p.argumentsText ?? JSON.stringify(p.input ?? {}) };
-      yield { type: "tool_stop", index };
+      yield { type: "tool_stop", index, ...(replay ? { replay } : {}) };
     } else if (p.type === "server_tool_result") {
       // The call and its result arrive together: the proxy already ran the
       // tool, so there is nothing to stream in between and no client-side
@@ -650,7 +836,7 @@ export async function* fabricateStream(
       yield { type: "server_tool_result", family: p.family, id: p.id, name: p.name, blockType: p.blockType, content: p.content, ...(p.errorCode !== undefined ? { errorCode: p.errorCode } : {}), ...(p.notExecuted ? { notExecuted: true } : {}), ...(p.resultOnly ? { resultOnly: true } : {}) };
       await pace(2);
     } else {
-      yield { type: "content_part", index, part: p };
+      yield nativeBlock(index, p, replay);
     }
   }
   if (data.logprobs) yield { type: "logprobs", value: data.logprobs };
