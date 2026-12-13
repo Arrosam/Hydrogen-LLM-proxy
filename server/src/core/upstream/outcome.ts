@@ -1,6 +1,7 @@
 import type { Response } from "../ir/response";
 import type { StreamEvent } from "../ir/stream";
 import type { Usage } from "../ir/usage";
+import type { ProviderFailure } from "./providerError";
 
 /** How an upstream attempt failed: an HTTP status, a timeout, a dead connection, or a config fault. */
 export type FailureKind = "http" | "timeout" | "network" | "error";
@@ -16,6 +17,9 @@ export interface SendFailure {
   usage?: Usage;
   /** The upstream error body (parsed JSON when possible), for logging. */
   body?: unknown;
+  /** The provider's classified failure when `message` is provider text: such a
+   * failure is reflected only through its classification (ARCH §7). */
+  failure?: ProviderFailure;
   /** The exact wire body that was sent upstream, for the request log. */
   sentBody?: Record<string, unknown>;
 }

@@ -1,5 +1,4 @@
 import { addUsage, ZERO_USAGE } from "../core/ir/usage";
-import { sanitizeUpstreamText } from "../core/proxy/errors";
 import { buildRequest, PublicCallIds } from "../core/format/registry";
 import type { ResolvedTarget } from "../catalog/catalog";
 import { project } from "../core/context/project";
@@ -16,7 +15,8 @@ import type { Response } from "../core/ir/response";
 import type { RenderTarget } from "../core/ir/request";
 import type { ThinkingLevel } from "../core/ir/params";
 import type { ReplayKeyring } from "../security/replayKeys";
-import { providerFailure, withReplayRejection } from "../core/upstream/providerError";
+import { PrivateValues, providerFailure, publicFailureMessage, withPublicFailures, withReplayRejection } from "../core/upstream/providerError";
+import { isCredentialHeader } from "../observability/redactor";
 import type { SendFailure } from "../core/upstream/outcome";
 import { requireAnswer } from "../core/ir/answer";
 import { FormatConversionError } from "../core/format/errors";
@@ -134,6 +134,8 @@ interface ProjectedAttempt {
   target: SendTarget & RenderTarget;
   rules: ProtocolReplayRules;
   generation: Generation;
+  /** The attempt's private values, redacted from operator-visible upstream text. */
+  privateValues: PrivateValues;
 }
 
 /** Resolve a possibly-live token rate (number | getter). Default 2000. */
@@ -339,7 +341,12 @@ export class ModelService {
     const { data, report, replay, rules } = projectFor(ready, t, merged.params.thinking, opts.replayKeys);
     prog?.record("llm", EXECUTION_REPLAY.PROJECT_NODE, `history projected for ${t.family}`, { ...report });
     const source: AssistantSource = { ...replay.producer, ...(rules.prefixBound ? { prefixDigest: prefixDigest(data, data.messages.length) } : {}) };
+    const headers = mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family);
+    const privateValues = new PrivateValues();
+    privateValues.addMessages(data.messages);
+    for (const [name, value] of Object.entries(headers)) if (isCredentialHeader(name)) privateValues.add(value);
     return {
+      privateValues,
       egress: buildRequest(t.family, data),
       rules,
       generation: { source, turn: newGenerationTurn(), calls: new PublicCallIds() },
@@ -350,7 +357,7 @@ export class ModelService {
         url: t.url,
         urls: replay.urls,
         replayPolicy: replay.policy,
-        headers: mergeForwardHeaders(t.headers, merged.params.forwardHeaders, t.family),
+        headers,
         providerMaxOutputTokens: t.providerMaxOutputTokens,
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
@@ -359,16 +366,23 @@ export class ModelService {
     };
   }
 
-  /** The attempt failure of an upstream rejection. A rejection of replayed
+  /**
+   * The attempt failure of an upstream rejection. A rejection of replayed
    * thinking/signatures/ids is flagged for the operator and never retried on
-   * the same step; fallback steps still run and re-project (ARCH §7). */
-  private sendFailure(sent: SendFailure, t: ResolvedTarget, rules: ProtocolReplayRules, prog: ProgressRecorder | null): AttemptResult<never> {
-    // Classification reads the raw upstream text; only the sanitized text is reflected (ARCH §7).
-    const message = sanitizeUpstreamText(sent.message);
-    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${message}`, { status: sent.status });
-    const failure = withReplayRejection({ ...providerFailure(sent.body ?? sent.message), status: sent.status }, rules.isReplayRejection);
+   * the same step; fallback steps still run and re-project (ARCH §7).
+   * Classification reads the raw upstream text. The public message of a
+   * provider-reported failure is its classification only; the operator detail
+   * and error body keep the provider text with the attempt's private values
+   * redacted by exact value (ARCH §6.6, §7).
+   */
+  private sendFailure(sent: SendFailure, t: ResolvedTarget, rules: ProtocolReplayRules, prog: ProgressRecorder | null, values: PrivateValues): AttemptResult<never> {
+    const reported = sent.failure !== undefined || sent.body != null;
+    const failure = withReplayRejection({ ...(sent.failure ?? providerFailure(sent.body ?? sent.message)), status: sent.status }, rules.isReplayRejection);
+    const message = reported ? publicFailureMessage(failure) : sent.message;
+    const detail = reported ? values.redact(failure.message) : undefined;
+    prog?.record("llm", "llm.receive", `upstream returned ${sent.status}: ${detail ?? message}`, { status: sent.status });
     if (failure.replayRejected) prog?.record("error", EXECUTION_REPLAY.REJECTED_NODE, EXECUTION_REPLAY.REJECTED_HINT, { provider: t.providerName, status: sent.status });
-    return { ok: false, status: sent.status, kind: sent.kind, errorBody: sent.body, usage: sent.usage,
+    return { ok: false, status: sent.status, kind: sent.kind, errorBody: values.redactJson(sent.body), usage: sent.usage, ...(detail ? { detail } : {}),
       ...(failure.replayRejected ? { message: message + EXECUTION_REPLAY.REJECTED_SUFFIX, retryable: false } : { message, retryable: sent.retryable }) };
   }
 
@@ -423,7 +437,7 @@ export class ModelService {
         signal: opts.signal,
         maxTotalBytes: opts.maxAttachmentBytes ?? this.def.maxAttachmentBytes,
       });
-      const { egress, target, rules, generation } = this.projectAttempt(ready, t, merged, step, { ...opts, timeoutMs }, prog);
+      const { egress, target, rules, generation, privateValues } = this.projectAttempt(ready, t, merged, step, { ...opts, timeoutMs }, prog);
       try { validateRenderedServerTools(egress.render(target), t.family, prepared); }
       catch (error) {
         if (!(error instanceof ServerToolPreflightError)) throw error;
@@ -433,7 +447,7 @@ export class ModelService {
       prog?.record("llm", "llm.send", `request initiated to ${t.upstreamModel} (${t.providerName})`, { model: t.upstreamModel, provider: t.providerName, url: t.url });
       dispatched.add(stepIndex);
       const sent = await egress.send(this.deps.transport, target);
-      if (!sent.ok) return this.sendFailure(sent, t, rules, prog);
+      if (!sent.ok) return this.sendFailure(sent, t, rules, prog, privateValues);
       prog?.record("llm", "llm.receive", `response generated and received from ${t.upstreamModel}`, { status: 200 });
       prog?.record("llm", "llm.result", `result parsed and ready for return`, { model: t.upstreamModel });
       // When thinking processing is enabled, the wire round-trip decoded this
@@ -554,7 +568,7 @@ export class ModelService {
         signal: opts.signal,
         maxTotalBytes: opts.maxAttachmentBytes ?? this.def.maxAttachmentBytes,
       });
-      const { egress, target, rules, generation } = this.projectAttempt(ready, t, merged, step, { ...opts, timeoutMs }, prog);
+      const { egress, target, rules, generation, privateValues } = this.projectAttempt(ready, t, merged, step, { ...opts, timeoutMs }, prog);
       try { validateRenderedServerTools(egress.withStream(true).render(target), t.family, prepared); }
       catch (error) {
         if (!(error instanceof ServerToolPreflightError)) throw error;
@@ -564,13 +578,13 @@ export class ModelService {
       prog?.record("llm", "llm.send", `stream request initiated to ${t.upstreamModel} (${t.providerName})`, { model: t.upstreamModel, provider: t.providerName, url: t.url });
       dispatched.add(stepIndex);
       const sent = await egress.relay(this.deps.transport, target);
-      if (!sent.ok) return this.sendFailure(sent, t, rules, prog);
+      if (!sent.ok) return this.sendFailure(sent, t, rules, prog, privateValues);
       prog?.record("llm", "llm.receive", `stream committed from ${t.upstreamModel} (headers received)`, { status: sent.status });
       prog?.record("llm", "llm.result", `stream events ready for relay`, { model: t.upstreamModel });
       return {
         ok: true,
         value: {
-          events: requireAnswer(sent.events),
+          events: requireAnswer(withPublicFailures(sent.events, privateValues)),
           family: t.family,
           upstreamModel: t.upstreamModel,
           providerName: t.providerName,

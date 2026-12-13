@@ -12,7 +12,7 @@ import { EXECUTION_REPLAY, generationOf, responseGeneration, type Generation } f
 import type { Response } from "../core/ir/response";
 import { ingressAnthropicVersion } from "../core/format/anthropicVersion";
 import { FormatConversionError } from "../core/format/errors";
-import { buildErrorBody, buildErrorFrame, errorFrame, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
+import { buildErrorBody, buildErrorFrame, errorFrame, failureLogMessage, failureMessage, failureStatus, pingFrame } from "../core/proxy/errors";
 import {
   newAccumulator,
   tapStream,
@@ -502,7 +502,7 @@ export class ProxyController {
             // The 200 is already on the wire; the failure travels in-stream.
             return this.replyFailureInStream(reply, ctx, outcome.result, { attemptPath: outcome.attemptPath, attempts: outcome.attempts });
           }
-          this.deps.activeRequests.finish(traceId, failureStatus(outcome.result), failureMessage(outcome.result));
+          this.deps.activeRequests.finish(traceId, failureStatus(outcome.result), failureLogMessage(outcome.result));
           return this.replyFailure(reply, ctx, outcome.result, { streaming: true, attemptPath: outcome.attemptPath, attempts: outcome.attempts });
         }
         await this.relay(reply, ctx, outcome.result.value, { attempts: outcome.attempts, attemptPath: outcome.attemptPath, committed: keepalive.committed });
@@ -520,7 +520,7 @@ export class ProxyController {
       jsonKeepalive.stop();
       if (!outcome.result.ok) {
         if (clientGone.signal.aborted) return this.replyClientGone(reply, ctx, false, outcome);
-        this.deps.activeRequests.finish(traceId, failureStatus(outcome.result), failureMessage(outcome.result));
+        this.deps.activeRequests.finish(traceId, failureStatus(outcome.result), failureLogMessage(outcome.result));
         if (jsonKeepalive.committed) {
           // The 200 (and heartbeat whitespace) is already on the wire; the
           // failure travels as the error JSON body.
@@ -652,10 +652,10 @@ export class ProxyController {
       traceId: ctx.traceId, tokenId: ctx.token.id, serviceId: ctx.service.id, requestedService: ctx.serviceName,
       ingress: ctx.ingress, streaming: true, httpStatus: status, http: ctx.http, usage,
       latencyMs: Date.now() - ctx.started, attempts: o.attempts, attemptPath: o.attemptPath,
-      error: `${message}${this.retrySuffix(o.attemptPath)} (delivered as in-stream error event)`,
+      error: `${failureLogMessage(failure)}${this.retrySuffix(o.attemptPath)} (delivered as in-stream error event)`,
     });
     this.deps.usage.record(ctx.token.id, usage.totalTokens);
-    this.deps.activeRequests.finish(ctx.traceId, status, message);
+    this.deps.activeRequests.finish(ctx.traceId, status, failureLogMessage(failure));
   }
 
   /**
@@ -685,7 +685,7 @@ export class ProxyController {
       traceId: ctx.traceId, tokenId: ctx.token.id, serviceId: ctx.service.id, requestedService: ctx.serviceName,
       ingress: ctx.ingress, streaming: false, httpStatus: status, http: ctx.http, usage,
       latencyMs: Date.now() - ctx.started, attempts: o.attempts, attemptPath: o.attemptPath,
-      error: `${message}${this.retrySuffix(o.attemptPath)} (delivered as error body after keep-alive commit)`,
+      error: `${failureLogMessage(failure)}${this.retrySuffix(o.attemptPath)} (delivered as error body after keep-alive commit)`,
     });
     this.deps.usage.record(ctx.token.id, usage.totalTokens);
   }
@@ -701,7 +701,7 @@ export class ProxyController {
     const message = failureMessage(failure);
     // When the failure was retried (e.g. 499), append the last retry context so
     // the log + client-facing error carry the full diagnosis trail.
-    const detailedError = message + this.retrySuffix(o.attemptPath);
+    const detailedError = failureLogMessage(failure) + this.retrySuffix(o.attemptPath);
     this.deps.logger.record({
       traceId: ctx.traceId, tokenId: ctx.token.id, serviceId: ctx.service.id, requestedService: ctx.serviceName,
       ingress: ctx.ingress, streaming: o.streaming, httpStatus: status, http: ctx.http, usage,
@@ -845,7 +845,7 @@ export class ProxyController {
         }
         else if (acc.incomplete) {
           status = acc.failure?.status ?? 502;
-          error = acc.error ?? "upstream stream ended before completion (truncated)";
+          error = acc.error ? failureLogMessage({ message: acc.error, detail: acc.failure?.message }) : "upstream stream ended before completion (truncated)";
           responseBody.incomplete = true;
           if (acc.error) responseBody.error = acc.error;
         }

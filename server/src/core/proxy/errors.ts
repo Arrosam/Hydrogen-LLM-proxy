@@ -33,15 +33,24 @@ export function failureStatus(f: AttemptFailure): number {
   return f.status >= 400 ? f.status : 502;
 }
 
-/** Human-readable message for a failed run (upstream body over transport message). */
+/** The public message of a failed run: Hydrogen's own text or, for an upstream
+ * failure, its classification (ARCH §7). Never the upstream body. */
 export function failureMessage(f: AttemptFailure): string {
-  return extractUpstreamMessage(f.errorBody) ?? f.message;
+  return f.message;
 }
 
-/** Sanitizing reflected upstream text (ARCH §6.6, §7): an opaque token -- a
- * run of base64 characters long enough to be a signature, encrypted content,
- * key or id and mixing letters with digits -- is never echoed. Ordinary words,
- * numbers and hyphenated model names are kept. */
+/** The operator log text of a failed run: the public message plus the redacted
+ * upstream detail when there is one. */
+export function failureLogMessage(f: Pick<AttemptFailure, "message" | "detail">): string {
+  return f.detail ? `${f.message} (upstream: ${f.detail})` : f.message;
+}
+
+/** Defense in depth for operator-visible upstream text (logs, attempt paths):
+ * an opaque-looking token -- a run of base64 characters long enough to be a
+ * signature, encrypted content, key or id and mixing letters with digits -- is
+ * masked. This is NOT the public boundary: clients never receive upstream text
+ * (core/upstream/providerError.ts publicFailureMessage), and the attempt's known
+ * private values are redacted by exact value first (PrivateValues). */
 export const UPSTREAM_TEXT_REDACTION = Object.freeze({
   MIN_TOKEN_CHARS: 20,
   TOKEN_CHARS: "A-Za-z0-9+/=",

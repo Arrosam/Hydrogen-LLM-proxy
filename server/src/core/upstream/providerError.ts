@@ -2,14 +2,116 @@
 // oversized-request detectors), MIT, Copyright (c) 2026 DeepSeek. Modified for
 // Hydrogen (status mapping, Google error envelopes, replay rejection). See THIRD_PARTY_NOTICES.md.
 import type { StreamEvent } from "../ir/stream";
+import type { Message } from "../ir/content";
+
+/** A condition only the provider's message states (see {@link providerFailure}). */
+export type MessageCondition = "context_window" | "request_too_large";
 
 export interface ProviderFailure {
+  /** The provider's own text: internal (classification, redacted logs), never public. */
   message: string;
   status: number;
   retryable: boolean;
   /** The provider rejected replayed thinking, signatures or item ids (ARCH §7).
    * Informational for the operator: it never triggers a retry. */
   replayRejected?: boolean;
+  /** Internal classification of a condition the status alone does not name. */
+  condition?: MessageCondition;
+}
+
+/**
+ * The public error boundary of upstream failures (ARCH §6.6, §7). A client is
+ * told only Hydrogen's classification of a failure, never provider text: an
+ * opaque provider value cannot be recognized reliably inside free text, so no
+ * provider text is reflected at all. Logs and progress keep the provider text
+ * with the attempt's known private values redacted by exact value.
+ */
+export const UPSTREAM_FAILURE = Object.freeze({
+  CONDITION_MESSAGE: Object.freeze({
+    context_window: "The request exceeds the upstream model's context window",
+    request_too_large: "The request is too large for the upstream provider",
+  }) as Readonly<Record<MessageCondition, string>>,
+  STATUS_MESSAGE: Object.freeze({
+    401: "The upstream provider rejected the configured credentials",
+    403: "The upstream provider denied the request",
+    404: "The upstream provider could not find the requested resource",
+    413: "The request is too large for the upstream provider",
+    429: "The upstream provider is rate limiting requests",
+    503: "The upstream provider is temporarily unavailable",
+    504: "The upstream provider timed out",
+    529: "The upstream provider is overloaded",
+  }) as Readonly<Record<number, string>>,
+  CLIENT_MESSAGE: "The upstream provider rejected the request",
+  SERVER_MESSAGE: "The upstream provider failed to complete the request",
+  CLIENT_ERROR: Object.freeze({ MIN: 400, MAX: 499 }),
+  REDACTED: "[redacted]",
+  /** Discriminator keys of replay records: protocol vocabulary, not private values. */
+  VOCABULARY_KEYS: Object.freeze(new Set(["kind", "itemKind", "type", "group", "index", "format"])) as ReadonlySet<string>,
+});
+
+/** What a client is told about an upstream failure: its classification only. */
+export function publicFailureMessage(failure: Pick<ProviderFailure, "status" | "condition">): string {
+  const f = UPSTREAM_FAILURE;
+  if (failure.condition) return f.CONDITION_MESSAGE[failure.condition];
+  return f.STATUS_MESSAGE[failure.status]
+    ?? (failure.status >= f.CLIENT_ERROR.MIN && failure.status <= f.CLIENT_ERROR.MAX ? f.CLIENT_MESSAGE : f.SERVER_MESSAGE);
+}
+
+/**
+ * The exact private values one upstream attempt holds: the replay bytes and
+ * native ids it sent or received, and its credentials (ARCH §6.6). Redaction
+ * is by known value, never by guessing which tokens look opaque.
+ */
+export class PrivateValues {
+  private readonly values = new Set<string>();
+
+  /** Every string leaf of a private field (replay record, id, credential). */
+  add(value: unknown, key?: string): void {
+    if (typeof value === "string") { if (value && !(key && UPSTREAM_FAILURE.VOCABULARY_KEYS.has(key))) this.values.add(value); }
+    else if (Array.isArray(value)) for (const item of value) this.add(item);
+    else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) this.add(v, k);
+  }
+
+  /** The replay data and native call ids an attempt's history carries. */
+  addMessages(messages: readonly Message[]): void {
+    for (const message of messages) for (const part of message.content) {
+      if ("binding" in part && part.binding) { this.add(part.binding.replay); this.add(part.binding.call?.nativeId); }
+      if (part.type === "reasoning") { this.add(part.signature); this.add(part.itemId); }
+    }
+  }
+
+  /** The private fields of one upstream stream event. */
+  addEvent(ev: StreamEvent): void {
+    if ("replay" in ev) this.add(ev.replay);
+    if (ev.type === "start" || ev.type === "tool_start") this.add(ev.id);
+    else if (ev.type === "reasoning_start" || ev.type === "reasoning_stop") { this.add(ev.id); this.add(ev.signature); }
+  }
+
+  redact(text: string): string {
+    let out = text;
+    for (const value of [...this.values].sort((a, b) => b.length - a.length)) out = out.split(value).join(UPSTREAM_FAILURE.REDACTED);
+    return out;
+  }
+
+  /** A JSON value with every string leaf redacted. */
+  redactJson(value: unknown): unknown {
+    if (typeof value === "string") return this.redact(value);
+    if (Array.isArray(value)) return value.map(item => this.redactJson(item));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.redactJson(v)]));
+    return value;
+  }
+}
+
+/** Upstream events with every in-stream provider failure behind the public
+ * boundary: the client-facing `error` is the classification, the retained
+ * internal `failure.message` has the attempt's private values redacted. */
+export async function* withPublicFailures(events: AsyncIterable<StreamEvent>, values: PrivateValues): AsyncGenerator<StreamEvent> {
+  for await (const ev of events) {
+    values.addEvent(ev);
+    yield ev.type === "finish" && ev.failure
+      ? { ...ev, error: publicFailureMessage(ev.failure), failure: { ...ev.failure, message: values.redact(ev.failure.message) } }
+      : ev;
+  }
 }
 
 /** Google API status names and their HTTP statuses (Gemini API troubleshooting,
@@ -78,7 +180,8 @@ export function providerFailure(value: unknown): ProviderFailure {
     : /authentication|invalid_api_key/.test(taxonomy) ? 401
     : /permission|forbidden/.test(taxonomy) ? 403
     : /invalid_request|invalid_argument|bad_request|validation|not_found|billing|insufficient_quota/.test(taxonomy) ? 400 : 502);
-  return { message, status, retryable: status === 429 || status >= 500 && status !== 502 };
+  const condition: MessageCondition | undefined = CONTEXT_WINDOW.test(withMessage) ? "context_window" : REQUEST_TOO_LARGE.test(withMessage) ? "request_too_large" : undefined;
+  return { message, status, retryable: status === 429 || status >= 500 && status !== 502, ...(condition ? { condition } : {}) };
 }
 
 /** The failure with the protocol's replay-rejection verdict (ARCH §7). */
