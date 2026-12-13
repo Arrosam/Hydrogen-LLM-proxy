@@ -37,8 +37,9 @@ import { MAX_TOOL_ARGUMENT_BYTES, parseToolArguments, UpstreamStreamError } from
 import { FormatConversionError } from "./errors";
 import { foldCacheIntoPrompt, uncachedPromptTokens, type Usage } from "../ir/usage";
 import { registerFormat } from "./registry";
+import { ANTHROPIC_REPLAY, extractNativeFields, mergeNativeFields } from "../context/protocols/anthropic";
 import type { PartReplay } from "../ir/producer";
-import { extractNativeFields, mergeNativeFields } from "../context/protocols/anthropic";
+import type { ClientReplaySealer } from "../envelope/types";
 import { WireRequest } from "./base";
 
 const GA_NATIVE_BLOCKS = new Set(["search_result", "tool_reference", "browser_state", "container_upload"]);
@@ -642,6 +643,102 @@ export class AnthropicRequest extends WireRequest {
   }
 }
 
+/** One canonical part as this wire's client blocks, private bytes as stored
+ * (pre-rewrite presentation, used when no sealer is configured). */
+function clientBlocks(p: ContentPart): unknown[] {
+  switch (p.type) {
+    case "reasoning":
+      if (p.redacted) return [{ type: "redacted_thinking", data: p.signature ?? "" }];
+      return [{ type: "thinking", thinking: p.text, ...(p.signature ? { signature: p.origin && p.origin !== "anthropic" ? encodeReasoning(p) : p.signature } : {}) }];
+    case "opaque":
+      return p.family === "anthropic" ? [structuredClone(p.value)] : [];
+    case "text":
+      return [{ type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}) }];
+    case "tool_use":
+      return [p.serverTool
+        ? { type: "server_tool_use", id: p.id, name: p.name, input: p.input ?? {}, caller: { type: "direct" } }
+        : { type: "tool_use", id: p.id, name: p.name, input: p.input ?? {}, ...p.anthropic }];
+    case "server_tool_result":
+      // Two blocks, in the order this wire defines: the call the provider made,
+      // then its result in the SAME assistant turn, paired by tool_use_id.
+      // `blockType` comes from the tool's own contract, so this renderer
+      // carries any result shape an adapter and operator agree on.
+      return [
+        ...(!p.resultOnly ? [{ type: "server_tool_use", id: p.id, name: p.name, input: p.input ?? {}, caller: { type: "direct" } }] : []),
+        // A call a pause declined to run stays pending: the call block with no
+        // result after it is the shape a client continues from, and inventing an
+        // outcome would name a failure that never happened.
+        // This wire models failure as its own content object, not as an array:
+        // an error can therefore never be mistaken for an empty result set. The
+        // code comes from the adapter when it named one.
+        ...(!p.notExecuted ? [{
+          type: p.blockType,
+          tool_use_id: p.id,
+          caller: { type: "direct" },
+          content: p.errorCode !== undefined
+            ? { type: `${p.blockType.includes("_tool_") ? p.blockType : p.blockType.replace(/_result$/, "_tool_result")}_error`, error_code: p.errorCode }
+            : p.content,
+        }] : []),
+      ];
+    default:
+      return [];
+  }
+}
+
+/** A carrier-only thinking block (ARCH §6.2 Messages companion). */
+function companionBlock(value: string): Record<string, unknown> {
+  return { type: "thinking", thinking: "", signature: value };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The part as the client may see it: allowlisted private fields removed. */
+function publicPart(p: ContentPart): ContentPart {
+  if (p.type === "text" && p.citations) {
+    const { value } = extractNativeFields({ type: ANTHROPIC_REPLAY.TEXT_BLOCK_TYPE, citations: p.citations });
+    return value.citations === p.citations ? p : { ...p, citations: value.citations as unknown[] };
+  }
+  if (p.type === "opaque" && p.family === "anthropic" && isRecord(p.value)) {
+    const { value } = extractNativeFields(p.value);
+    return value === p.value ? p : { ...p, value };
+  }
+  return p;
+}
+
+/**
+ * Client blocks of one PUBLIC part with its sealed values placed (ARCH §6.2):
+ * thinking carries the first value in `signature`, redacted thinking in
+ * `data` (and disappears without one: it has nothing public), every other
+ * block is followed by companions; extra fragments always become companions.
+ * Never emits a pre-rewrite private field.
+ */
+function sealedBlocks(p: ContentPart, values: readonly string[]): unknown[] {
+  const [first, ...rest] = values;
+  if (p.type === "reasoning") {
+    const redacted = p.binding?.replay?.kind === "anthropic_redacted" || p.redacted === true;
+    if (first === undefined) return redacted ? [] : [{ type: "thinking", thinking: p.text }];
+    return [redacted ? { type: "redacted_thinking", data: first } : { type: "thinking", thinking: p.text, signature: first }, ...rest.map(companionBlock)];
+  }
+  return [...clientBlocks(p), ...values.map(companionBlock)];
+}
+
+/** Buffered client content with every bound block sealed and the end record
+ * appended within the turn (ARCH §6.1–§6.2). Bindings are stamped upstream;
+ * parts without one are presented with no private bytes. */
+function sealedContent(parts: readonly ContentPart[], sealer: ClientReplaySealer): unknown[] {
+  const retained: number[] = [];
+  const content = parts.flatMap(p => {
+    const shown = publicPart(p);
+    const binding = (p as BoundPart).binding;
+    if (!binding) return sealedBlocks(shown, []);
+    retained.push(binding.ordinal);
+    return sealedBlocks(shown, sealer.closeBlock(shown, binding));
+  });
+  return retained.length ? [...content, ...sealer.finish(retained).map(companionBlock)] : content;
+}
+
 /** SSE event names of this wire's stream. */
 const WIRE_EVENT = Object.freeze({
   messageStart: "message_start", blockStart: "content_block_start", blockDelta: "content_block_delta",
@@ -853,42 +950,9 @@ export class AnthropicResponse extends Response {
   /** `opts.thinkingFormat` names a Chat Completions field; this wire has one
    * native thinking block and no field to choose between. The content-level
    * formats (`think_tags`, `none`) were already applied before rendering. */
-  renderSelf(model: string, _opts?: RenderOptions): Record<string, unknown> {
+  renderSelf(model: string, opts?: RenderOptions): Record<string, unknown> {
     assertContentFamily(this.content, this.family);
-    const content: unknown[] = [];
-    for (const p of this.content) {
-      if (p.type === "reasoning") {
-        if (p.redacted) content.push({ type: "redacted_thinking", data: p.signature ?? "" });
-        else content.push({ type: "thinking", thinking: p.text, ...(p.signature ? { signature: p.origin && p.origin !== "anthropic" ? encodeReasoning(p) : p.signature } : {}) });
-      }
-      else if (p.type === "opaque" && p.family === "anthropic") content.push(structuredClone(p.value));
-      else if (p.type === "text") content.push({ type: "text", text: p.text, ...(p.citations ? { citations: p.citations } : {}) });
-      else if (p.type === "tool_use") content.push(p.serverTool
-        ? { type: "server_tool_use", id: p.id, name: p.name, input: p.input ?? {}, caller: { type: "direct" } }
-        : { type: "tool_use", id: p.id, name: p.name, input: p.input ?? {}, ...p.anthropic });
-      else if (p.type === "server_tool_result") {
-        // Two blocks, in the order this wire defines: the call the provider made,
-        // then its result in the SAME assistant turn, paired by tool_use_id.
-        // `blockType` comes from the tool's own contract, so this renderer
-        // carries any result shape an adapter and operator agree on.
-        if (!p.resultOnly) content.push({ type: "server_tool_use", id: p.id, name: p.name, input: p.input ?? {}, caller: { type: "direct" } });
-        // A call a pause declined to run stays pending: the call block with no
-        // result after it is the shape a client continues from, and inventing an
-        // outcome would name a failure that never happened.
-        if (p.notExecuted) continue;
-        // This wire models failure as its own content object, not as an array:
-        // an error can therefore never be mistaken for an empty result set. The
-        // code comes from the adapter when it named one.
-        content.push({
-          type: p.blockType,
-          tool_use_id: p.id,
-          caller: { type: "direct" },
-          content: p.errorCode !== undefined
-            ? { type: `${p.blockType.includes("_tool_") ? p.blockType : p.blockType.replace(/_result$/, "_tool_result")}_error`, error_code: p.errorCode }
-            : p.content,
-        });
-      }
-    }
+    const content = opts?.sealer ? sealedContent(this.content, opts.sealer) : this.content.flatMap(clientBlocks);
     // Native zero-output cache prewarm is genuinely empty, not invented text.
     if (content.length === 0 && !this.anthropic) content.push({ type: "text", text: "" });
     return {
