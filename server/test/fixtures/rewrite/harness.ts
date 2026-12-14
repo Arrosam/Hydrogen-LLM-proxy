@@ -21,7 +21,7 @@ import type { RequestData } from "../../../src/core/ir/request";
 import type { Family } from "../../../src/core/ir/params";
 import type { AssistantSource, Producer } from "../../../src/core/ir/producer";
 import { BlockAccumulator, generationBinder, type StreamContext } from "../../../src/core/ir/stream";
-import { newGenerationTurn } from "../../../src/core/ir/content";
+import { newGenerationTurn, normalizeMessages } from "../../../src/core/ir/content";
 import { encodeReasoning, encodeRedacted } from "../../../src/core/format/reasoningBridge";
 import { CLIENTS, type Received } from "./clients";
 import { KEYS, MARKERS, MODELS, PROVIDERS, RAW, RULES_MODULE, SERVICE, type ProviderRow } from "./constants";
@@ -92,12 +92,14 @@ export class ReplayHarness {
       policy: { ...DEFAULT_REPLAY_POLICY, ...policy } };
   }
 
-  /** ARCH §4.1 steps 1-2: client parse with carrier extraction, then the one restore. */
+  /** ARCH §4.1 steps 1-2, §2.6: client parse with carrier extraction on the RAW
+   * wire messages (each CarrierRef.run counts raw assistant messages), the one
+   * restore on those raw messages, then normalization. */
   ingest(clientFamily: Family, body: Json, binding: EnvelopeBinding | null = this.binding): Ingested {
     const refs: CarrierRef[] = [];
-    const parsed = requestClassOf(clientFamily).parse(structuredClone(body), undefined, { carriers: refs });
+    const parsed = requestClassOf(clientFamily).parse(structuredClone(body), undefined, { carriers: refs, raw: true });
     const { messages, report } = this.envelope.restoreWithReport(parsed.messages, refs, binding);
-    return { data: { ...parsed.data(), messages }, refs, restore: report };
+    return { data: { ...parsed.data(), messages: normalizeMessages(messages) }, refs, restore: report };
   }
 
   /** ARCH §4.1 step 3: project for the attempt and render with its codec. */

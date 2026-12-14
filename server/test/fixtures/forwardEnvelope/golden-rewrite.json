@@ -1,0 +1,164 @@
+{
+  "anthropic->anthropic:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/anthropic/v1/v1/messages",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the weather in Paris?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"text\",\"text\":\"Checking now.\"},{\"type\":\"tool_use\",\"id\":\"toolu_01RawCallOne\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"toolu_01RawCallTwo\",\"name\":\"get_weather\",\"input\":{\"city\":\"Lyon\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01RawCallOne\",\"content\":\"20C\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01RawCallTwo\",\"content\":\"18C\"}]}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512},\"max_tokens\":1024}"
+      }
+    ]
+  },
+  "anthropic->anthropic:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/anthropic/v1/v1/messages",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the weather in Paris?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"text\",\"text\":\"Checking now.\"},{\"type\":\"tool_use\",\"id\":\"toolu_01RawCallOne\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"toolu_01RawCallTwo\",\"name\":\"get_weather\",\"input\":{\"city\":\"Lyon\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01RawCallOne\",\"content\":\"20C\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01RawCallTwo\",\"content\":\"18C\"}]}],\"stream\":true,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512},\"max_tokens\":1024}"
+      }
+    ]
+  },
+  "anthropic->openai_completion:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/chat/v1/chat/completions",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"Checking now.\",\"reasoning_content\":\"Let me check the weather.\",\"tool_calls\":[{\"id\":\"toolu_01RawCallOne\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}},{\"id\":\"toolu_01RawCallTwo\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"toolu_01RawCallOne\",\"content\":\"20C\"},{\"role\":\"tool\",\"tool_call_id\":\"toolu_01RawCallTwo\",\"content\":\"18C\"}],\"reasoning_effort\":\"minimal\",\"max_tokens\":1024}"
+      }
+    ]
+  },
+  "anthropic->openai_completion:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/chat/v1/chat/completions",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"Checking now.\",\"reasoning_content\":\"Let me check the weather.\",\"tool_calls\":[{\"id\":\"toolu_01RawCallOne\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}},{\"id\":\"toolu_01RawCallTwo\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"toolu_01RawCallOne\",\"content\":\"20C\"},{\"role\":\"tool\",\"tool_call_id\":\"toolu_01RawCallTwo\",\"content\":\"18C\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"minimal\",\"max_tokens\":1024}"
+      }
+    ]
+  },
+  "anthropic->openai_responses:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/responses/v1/responses",
+        "raw": "{\"model\":\"up\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"type\":\"function_call\",\"call_id\":\"toolu_01RawCallOne\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"toolu_01RawCallTwo\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"toolu_01RawCallOne\",\"output\":\"20C\"},{\"type\":\"function_call_output\",\"call_id\":\"toolu_01RawCallTwo\",\"output\":\"18C\"}],\"store\":false,\"reasoning\":{\"effort\":\"minimal\"},\"max_output_tokens\":1024,\"include\":[\"reasoning.encrypted_content\"]}"
+      }
+    ]
+  },
+  "anthropic->openai_responses:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/responses/v1/responses",
+        "raw": "{\"model\":\"up\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"type\":\"function_call\",\"call_id\":\"toolu_01RawCallOne\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"toolu_01RawCallTwo\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"toolu_01RawCallOne\",\"output\":\"20C\"},{\"type\":\"function_call_output\",\"call_id\":\"toolu_01RawCallTwo\",\"output\":\"18C\"}],\"store\":false,\"reasoning\":{\"effort\":\"minimal\"},\"max_output_tokens\":1024,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]}"
+      }
+    ]
+  },
+  "openai_completion->anthropic:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/anthropic/v1/v1/messages",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the weather in Paris?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"text\",\"text\":\"Checking now.\"},{\"type\":\"tool_use\",\"id\":\"call_raw_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"call_raw_2\",\"name\":\"get_weather\",\"input\":{\"city\":\"Lyon\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_raw_1\",\"content\":[{\"type\":\"text\",\"text\":\"20C\"}]},{\"type\":\"tool_result\",\"tool_use_id\":\"call_raw_2\",\"content\":[{\"type\":\"text\",\"text\":\"18C\"}]}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Checking now.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Thanks, and tomorrow?\"}]}]}"
+      }
+    ]
+  },
+  "openai_completion->anthropic:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/anthropic/v1/v1/messages",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the weather in Paris?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"text\",\"text\":\"Checking now.\"},{\"type\":\"tool_use\",\"id\":\"call_raw_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"call_raw_2\",\"name\":\"get_weather\",\"input\":{\"city\":\"Lyon\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_raw_1\",\"content\":[{\"type\":\"text\",\"text\":\"20C\"}]},{\"type\":\"tool_result\",\"tool_use_id\":\"call_raw_2\",\"content\":[{\"type\":\"text\",\"text\":\"18C\"}]}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Checking now.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Thanks, and tomorrow?\"}]}],\"stream\":true}"
+      }
+    ]
+  },
+  "openai_completion->openai_completion:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/chat/v1/chat/completions",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"Checking now.\",\"reasoning_content\":\"Let me check the weather.\",\"tool_calls\":[{\"id\":\"call_raw_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}},{\"id\":\"call_raw_2\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_raw_1\",\"content\":\"20C\"},{\"role\":\"tool\",\"tool_call_id\":\"call_raw_2\",\"content\":\"18C\"},{\"role\":\"assistant\",\"content\":\"Checking now.\"},{\"role\":\"user\",\"content\":\"Thanks, and tomorrow?\"}]}"
+      }
+    ]
+  },
+  "openai_completion->openai_completion:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/chat/v1/chat/completions",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"Checking now.\",\"reasoning_content\":\"Let me check the weather.\",\"tool_calls\":[{\"id\":\"call_raw_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}},{\"id\":\"call_raw_2\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_raw_1\",\"content\":\"20C\"},{\"role\":\"tool\",\"tool_call_id\":\"call_raw_2\",\"content\":\"18C\"},{\"role\":\"assistant\",\"content\":\"Checking now.\"},{\"role\":\"user\",\"content\":\"Thanks, and tomorrow?\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+      }
+    ]
+  },
+  "openai_completion->openai_responses:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/responses/v1/responses",
+        "raw": "{\"model\":\"up\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_raw_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"call_raw_2\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_raw_1\",\"output\":\"20C\"},{\"type\":\"function_call_output\",\"call_id\":\"call_raw_2\",\"output\":\"18C\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Thanks, and tomorrow?\"}]}],\"store\":false,\"include\":[\"reasoning.encrypted_content\"]}"
+      }
+    ]
+  },
+  "openai_completion->openai_responses:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/responses/v1/responses",
+        "raw": "{\"model\":\"up\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_raw_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"call_raw_2\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_raw_1\",\"output\":\"20C\"},{\"type\":\"function_call_output\",\"call_id\":\"call_raw_2\",\"output\":\"18C\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Thanks, and tomorrow?\"}]}],\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]}"
+      }
+    ]
+  },
+  "openai_responses->anthropic:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/anthropic/v1/v1/messages",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the weather in Paris?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"text\",\"text\":\"Checking now.\"},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"get_weather\",\"input\":{\"city\":\"Lyon\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"20C\"}]},{\"type\":\"tool_result\",\"tool_use_id\":\"call_2\",\"content\":[{\"type\":\"text\",\"text\":\"18C\"}]}]}]}"
+      }
+    ]
+  },
+  "openai_responses->anthropic:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/anthropic/v1/v1/messages",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the weather in Paris?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"thinking\",\"thinking\":\"Let me check the weather.\"},{\"type\":\"text\",\"text\":\"Checking now.\"},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"get_weather\",\"input\":{\"city\":\"Lyon\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"20C\"}]},{\"type\":\"tool_result\",\"tool_use_id\":\"call_2\",\"content\":[{\"type\":\"text\",\"text\":\"18C\"}]}]}],\"stream\":true}"
+      }
+    ]
+  },
+  "openai_responses->openai_completion:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/chat/v1/chat/completions",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"Checking now.\",\"reasoning_content\":\"Let me check the weather.Let me check the weather.\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}},{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"20C\"},{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"18C\"}]}"
+      }
+    ]
+  },
+  "openai_responses->openai_completion:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/chat/v1/chat/completions",
+        "raw": "{\"model\":\"up\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"Checking now.\",\"reasoning_content\":\"Let me check the weather.Let me check the weather.\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}},{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"20C\"},{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"18C\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+      }
+    ]
+  },
+  "openai_responses->openai_responses:json": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/responses/v1/responses",
+        "raw": "{\"model\":\"up\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"20C\"},{\"type\":\"function_call_output\",\"call_id\":\"call_2\",\"output\":\"18C\"}],\"store\":false,\"include\":[\"reasoning.encrypted_content\"]}"
+      }
+    ]
+  },
+  "openai_responses->openai_responses:stream": {
+    "status": 200,
+    "upstream": [
+      {
+        "url": "/responses/v1/responses",
+        "raw": "{\"model\":\"up\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me check the weather.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking now.\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lyon\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"20C\"},{\"type\":\"function_call_output\",\"call_id\":\"call_2\",\"output\":\"18C\"}],\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]}"
+      }
+    ]
+  }
+}

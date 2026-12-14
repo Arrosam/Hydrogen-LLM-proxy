@@ -18,7 +18,7 @@ import { HttpToolSchema } from "../src/execution/toolHttp";
 import { HostedToolOptionsSchema } from "../src/execution/definition";
 import { ServiceFactory } from "../src/execution/serviceFactory";
 import { prepareServerTools } from "../src/execution/serverTools";
-import type { InvokeOptions } from "../src/execution/modelService";
+import { responseGeneration, type InvokeOptions } from "../src/execution/modelService";
 import type { Invocation } from "../src/execution/outcome";
 import { ResponsesController } from "../src/transport/responsesController";
 import { ProxyController } from "../src/transport/proxyController";
@@ -56,7 +56,8 @@ beforeEach(() => {
     const inv = await invoke(request, options); if (!inv.result.ok) throw new Error("fixture");
     const data = inv.result.value.response.data();
     async function* events() { for await (const event of fabricateStream(data, Infinity)) { yield event; if (event.type === "text_delta" && streamGate) await streamGate; } }
-    return { ...inv, result: { ok: true, value: { ...inv.result.value, dropReasoning: false, events: events() } } };
+    // Like real execution, a stream value names the generation that produced it (ARCH 4.1 step 4).
+    return { ...inv, result: { ok: true, value: { ...inv.result.value, dropReasoning: false, events: events(), generation: responseGeneration(data.content) } } };
   } };
   const captureFactory = new ServiceFactory(services, { catalog: {} as ProxyDeps["catalog"], transport: { postStream: adapter } as unknown as ProxyDeps["transport"] }, 1000, null, tools);
   const deps = { services, tokens, transport: { postStream: adapter }, factory: {
@@ -73,16 +74,32 @@ function bind(mode: "all" | "progress" | "final" = "progress") {
 }
 const toolCall: ContentPart = { type: "tool_use", id: "call1", name: "lookup", input: {} };
 const hostedCall: ContentPart = { type: "tool_use", id: "call1", name: "provider_server_side_lookup", input: {} };
+/** Synthetic Anthropic generation as execution stamps it (ARCH 2.2, 2.3): the
+ * signature and redacted data live in each part's binding. The fake executor
+ * bypasses execution, so the stamp is part of its output. */
+const GENERATION = Object.freeze({ source: { protocol: "anthropic" as const, provider: "p1_state_api", model: "up" }, turn: "5eed0000000000000000000000000001" });
+const signedThought = (text: string, ordinal = 0): ContentPart => ({ type: "reasoning", text,
+  binding: { ...GENERATION, ordinal, replay: { kind: "anthropic_signature", signature: "sig" } } });
+const redactedThought = (ordinal: number): ContentPart => ({ type: "reasoning", text: "",
+  binding: { ...GENERATION, ordinal, replay: { kind: "anthropic_redacted", data: "opaque" } } });
+/** `toolCall` stamped like every other part of its generation (call binding of stampGeneration). */
+const boundCall = (ordinal: number): ContentPart => ({ ...toolCall, binding: { ...GENERATION, ordinal, call: { publicId: "call1", nativeId: "call1" } } });
+/** The public call handle a response gave its client (ARCH 5.3, 6.5): never the upstream id. */
+const publicCallId = (body: { output: Array<{ type: string; call_id?: string }> }): string => {
+  const id = body.output.find(item => item.type === "function_call")?.call_id;
+  expect(id).toMatch(/^hyc_[0-9a-f]{24}$/);
+  return id!;
+};
 
 describe("Responses and Conversations HTTP API", () => {
   it("conversation mode retains Anthropic signatures and redacted blocks for the next turn", async () => {
     const conversation = await app.inject({ method: "POST", url: "/v1/conversations", headers: headers(), payload: {} });
-    outputs.push([{ type: "reasoning", origin: "anthropic", text: "signed thought", signature: "sig" }, { type: "reasoning", origin: "anthropic", text: "", signature: "opaque", redacted: true }, toolCall]);
+    outputs.push([signedThought("signed thought"), redactedThought(1), boundCall(2)]);
     const first = await create({ conversation: { id: conversation.json().id } }); expect(first.statusCode).toBe(200);
-    const next = await create({ conversation: { id: conversation.json().id }, input: [{ type: "function_call_output", call_id: "call1", output: "found" }] }); expect(next.statusCode).toBe(200);
+    const next = await create({ conversation: { id: conversation.json().id }, input: [{ type: "function_call_output", call_id: publicCallId(first.json()), output: "found" }] }); expect(next.statusCode).toBe(200);
     const content = requests[1].messages.flatMap(message => message.content);
-    expect(content).toContainEqual({ type: "reasoning", origin: "anthropic", text: "signed thought", signature: "sig" });
-    expect(content).toContainEqual({ type: "reasoning", origin: "anthropic", text: "", signature: "opaque", redacted: true });
+    expect(content).toContainEqual(signedThought("signed thought"));
+    expect(content).toContainEqual(redactedThought(1));
     const listed = await app.inject({ url: `/v1/conversations/${conversation.json().id}/items`, headers: headers() });
     expect(listed.payload).not.toContain("__hydrogenCanonicalMessages");
   });
@@ -98,27 +115,27 @@ describe("Responses and Conversations HTTP API", () => {
   });
   it.each([false, true])("hides presentation but preserves original for stored continuation (stream=%s)", async stream => {
     services.update(serviceId, { definition: { timeoutMs: 1000, steps: [{ model: "m", provider: "p" }], thinkingFormat: "none" } });
-    outputs.push([{ type: "reasoning", origin: "anthropic", text: "secret thought", signature: "sig" }, toolCall]);
+    outputs.push([signedThought("secret thought"), boundCall(1)]);
     const response = await create({ stream });
     expect(response.statusCode).toBe(200);
     expect(response.payload).not.toContain("secret thought");
     const body = stream ? response.payload.split("\n").filter(line => line.startsWith("data: "))
       .map(line => JSON.parse(line.slice(6))).find(event => event.type === "response.completed").response : response.json();
-    const next = await create({ previous_response_id: body.id, input: [{ type: "function_call_output", call_id: "call1", output: "found" }] });
+    const next = await create({ previous_response_id: body.id, input: [{ type: "function_call_output", call_id: publicCallId(body), output: "found" }] });
     expect(next.statusCode).toBe(200);
-    expect(requests[1].messages.flatMap(message => message.content)).toContainEqual({ type: "reasoning", origin: "anthropic", text: "secret thought", signature: "sig" });
+    expect(requests[1].messages.flatMap(message => message.content)).toContainEqual(signedThought("secret thought"));
   });
   it("store:false still permits hidden thinking when a durable conversation retains history", async () => {
     services.update(serviceId, { definition: { timeoutMs: 1000, steps: [{ model: "m", provider: "p" }], thinkingFormat: "none" } });
     const conversation = (await app.inject({ method: "POST", url: "/v1/conversations", headers: headers(), payload: {} })).json();
-    outputs.push([{ type: "reasoning", origin: "anthropic", text: "private thought", signature: "sig" }, toolCall]);
+    outputs.push([signedThought("private thought"), boundCall(1)]);
     const first = await create({ store: false, conversation: conversation.id });
     expect(first.statusCode).toBe(200);
     expect(first.payload).not.toContain("private thought");
     expect(repo.response(first.json().id, owner.token.id)).toBeUndefined();
-    const next = await create({ conversation: conversation.id, input: [{ type: "function_call_output", call_id: "call1", output: "found" }] });
+    const next = await create({ conversation: conversation.id, input: [{ type: "function_call_output", call_id: publicCallId(first.json()), output: "found" }] });
     expect(next.statusCode).toBe(200);
-    expect(requests[1].messages.flatMap(message => message.content)).toContainEqual({ type: "reasoning", origin: "anthropic", text: "private thought", signature: "sig" });
+    expect(requests[1].messages.flatMap(message => message.content)).toContainEqual(signedThought("private thought"));
   });
   it("stores stable response identity and restores messages without inheriting instructions", async () => {
     const first = await create({ instructions: "first-only" }); expect(first.statusCode).toBe(200);

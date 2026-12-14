@@ -20,7 +20,9 @@ import { CLIENTS } from "./fixtures/rewrite/clients";
 import { MODELS, PROVIDERS, RAW, TEXT } from "./fixtures/rewrite/constants";
 import { hydrogenSyntax, ReplayHarness, rulesFor } from "./fixtures/rewrite/harness";
 import { Generation, request, results, system, user } from "./fixtures/rewrite/history";
-import { cardIt, cardTodo } from "./fixtures/rewrite/pending";
+import { cardIt } from "./fixtures/rewrite/pending";
+import { SYSTEM, SystemReplay } from "./fixtures/clientReplay/system";
+import { EXECUTION_REPLAY } from "../src/execution/modelService";
 
 type Json = Record<string, any>;
 
@@ -346,7 +348,27 @@ describe("T3 replay-rejection detectors (§4.3, §5)", () => {
         expect((await rulesFor(family)).isReplayRejection(status, message)).toBe(rejected);
       });
   }
-  cardTodo(["C9"], "a replay rejection sets ProviderFailure.replayRejected, names the provider in the request log and still advances to the next step without auto-retry");
+  cardIt(["C9"], "a replay rejection sets ProviderFailure.replayRejected, names the provider in the request log and still advances to the next step without auto-retry", async () => {
+    const sys = await SystemReplay.start();
+    try {
+      const [x, y] = [SYSTEM.FALLBACK.X, SYSTEM.FALLBACK.Y];
+      // X would even be retried on a 400 by its own policy: a replay rejection must not be.
+      sys.addService("t3-replay-rejection", ["p-" + x, "p-" + y], { maxAttempts: 3, on: [400], intervalMs: 0 });
+      sys.faults.set(x, { kind: "status", status: 400, body: { type: "error", error: { type: "invalid_request_error", message: "thinking block validation failed" } } });
+      const t = await sys.send("anthropic", "t3-replay-rejection", CLIENTS.anthropic.request([{ kind: "user", text: TEXT.PROMPT }]));
+      expect(t.status, t.payload).toBe(200);
+      expect(t.upstream.map(u => u.tag)).toEqual([x, y]);
+      const flagged = sys.progress.filter(e => e.node === EXECUTION_REPLAY.REJECTED_NODE);
+      expect(flagged.map(e => e.detail)).toEqual([{ provider: "p-" + x, status: 400 }]);
+      const log = JSON.stringify(sys.requestLogs());
+      expect(log).toContain("p-" + x);
+      expect(log).toContain(EXECUTION_REPLAY.REJECTED_SUFFIX.trim());
+      // Control: the same policy does retry an ordinary 400 on X before advancing.
+      sys.faults.set(x, { kind: "status", status: 400, body: { type: "error", error: { type: "invalid_request_error", message: "max_tokens too large" } } });
+      const control = await sys.send("anthropic", "t3-replay-rejection", CLIENTS.anthropic.request([{ kind: "user", text: TEXT.PROMPT }]));
+      expect(control.upstream.map(u => u.tag)).toEqual([x, x, x, y]);
+    } finally { await sys.close(); }
+  }, 60_000);
 });
 
 describe("T3 Google targets (step 8 dummy signature, §5.4)", () => {

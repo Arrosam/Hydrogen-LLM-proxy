@@ -223,9 +223,19 @@ class ResponsesUpstream extends UpstreamWire {
       call_id: item.call_id ?? null, arguments: item.arguments ?? null };
   }
 
+  /** Responses spreads one generation over several adjacent output items: a
+   * generation is a run of assistant-side items, ended by any other item. */
   generations(body: Json): unknown[] {
-    const items = (body.input ?? []).filter((i: Json) => i.type === "reasoning" || i.type === "function_call" || (i.type === "message" && i.role === "assistant"));
-    return items.map((i: Json) => this.view(i));
+    const assistantSide = (i: Json) => i.type === "reasoning" || i.type === "function_call" || (i.type === "message" && i.role === "assistant");
+    const runs: Json[][] = [];
+    let open = false;
+    for (const item of body.input ?? []) {
+      if (!assistantSide(item)) { open = false; continue; }
+      if (!open) runs.push([]);
+      open = true;
+      runs.at(-1)!.push(this.view(item));
+    }
+    return runs;
   }
 
   expected(turn: TurnNo): unknown {
@@ -263,6 +273,8 @@ class GoogleUpstream extends UpstreamWire {
   }
 
   sse(body: Json): string {
+    // A blocked prompt has no candidate at all: one frame carries the feedback.
+    if (!body.candidates) return sseFrame(body);
     const parts = body.candidates[0].content.parts as Json[];
     const frames = parts.map((part, i) => sseFrame({ candidates: [{ content: { role: "model", parts: [part] }, index: 0,
       ...(i === parts.length - 1 ? { finishReason: "STOP" } : {}) }],

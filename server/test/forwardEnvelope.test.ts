@@ -23,6 +23,13 @@
  * `stripped`). The strip result and the outbound upstream body must equal what
  * that hand-stripped body yields; envelope-free bodies must reach the upstream
  * byte-identical to a golden captured on `main` (T0-1).
+ *
+ * Rewrite (feat/dsh-mode-rewrite, ARCH revision 3): the unit strip tests still
+ * pin `stripForwardEnvelopes` (C0, deleted by C13). Through the real app the
+ * rewrite OPENS envelopes instead of stripping them (6.4): a value that does
+ * not verify loses its carrier, but readable reasoning stays and follows the
+ * target's D1 policy (O4). The system tests therefore compare with
+ * `degraded` and with the reviewed `golden-rewrite.json` (TEST-CHANGES.md T0).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -30,7 +37,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ENVELOPE_MARKERS } from "../src/core/envelope/markers";
 import { stripForwardEnvelopes } from "../src/core/format/forwardEnvelope";
 import { parseRequest } from "../src/core/format";
-import { echo, FAMILIES, IDS, raw, stripped, TEXT, type Family } from "./fixtures/forwardEnvelope/bodies";
+import { degraded, echo, FAMILIES, IDS, raw, stripped, TEXT, type Family } from "./fixtures/forwardEnvelope/bodies";
 import { ENVELOPE, ENVELOPES, envelopeLeaks, expectedReplacementId, NOT_ENVELOPES, NOT_RESERVED_IDS } from "./fixtures/forwardEnvelope/frames";
 import { captureGolden, normalizeUpstream, STREAM_MODES, type GoldenEntry } from "./fixtures/forwardEnvelope/golden";
 import { HARNESS, startHarness, type Harness, type Sent } from "./fixtures/forwardEnvelope/harness";
@@ -40,7 +47,7 @@ type Body = Record<string, unknown>;
 const strip = (f: Family, body: Body): Body => stripForwardEnvelopes(f, body as any) as Body;
 const clone = <T>(v: T): T => structuredClone(v);
 const LIMITS = Object.freeze({ CHAT_TOOL_ID: 40, ANTHROPIC_TOOL_ID: 64, ID_PATTERN: /^[A-Za-z0-9_-]+$/, LONG_ID_SUFFIX: 200 });
-const GOLDEN_FILE = path.join(__dirname, "fixtures/forwardEnvelope/golden-main.json");
+const GOLDEN_FILE = path.join(__dirname, "fixtures/forwardEnvelope/golden-rewrite.json");
 const RAW_VALUES = [TEXT.RAW_SIGNATURE, TEXT.RAW_REDACTED, TEXT.RAW_ENCRYPTED];
 const RAW_IDS: Record<Family, string[]> = {
   anthropic: [IDS.RAW_ANTHROPIC_1],
@@ -214,13 +221,13 @@ describe("AC4 malformed request shapes never throw", () => {
   for (const f of FAMILIES) it(f, () => { for (const s of shapes) expect(() => strip(f, clone(s))).not.toThrow(); });
 });
 
-describe("public parse path: parseRequest strips before parsing (same-family render)", () => {
+describe("public parse path: parseRequest removes carriers before parsing (same-family render)", () => {
   const TARGET = { upstreamModel: HARNESS.UPSTREAM_MODEL };
   const render = (f: Family, body: Body) => normalizeUpstream(JSON.stringify(parseRequest(f, { model: "m", ...body }).render(TARGET)));
   for (const f of FAMILIES) {
     it(f, () => {
       const out = render(f, echo(f, ENVELOPE));
-      expect(out).toBe(render(f, stripped(f)));
+      expect(out).toBe(render(f, degraded(f)));
       expect(envelopeLeaks(out)).toEqual([]);
     });
   }
@@ -242,15 +249,18 @@ describe("system: real app -> captured upstream request", () => {
     for (const u of s.upstream) expect(envelopeLeaks(u.raw), u.raw).toEqual([]);
   };
 
-  it("T0-1 envelope-free 2.3.x requests reach every upstream byte-identical to main (golden)", async () => {
+  it("T0-1 envelope-free 2.3.x requests reach every upstream byte-identical to the reviewed rewrite golden; no raw private value is forwarded", async () => {
     const golden = JSON.parse(fs.readFileSync(GOLDEN_FILE, "utf8")) as Record<string, GoldenEntry>;
-    expect(await captureGolden(h)).toEqual(golden);
+    const captured = await captureGolden(h);
+    expect(captured).toEqual(golden);
+    const sent = JSON.stringify(captured);
+    for (const value of [TEXT.RAW_SIGNATURE, TEXT.RAW_REDACTED, TEXT.RAW_ENCRYPTED]) expect(sent).not.toContain(value);
   });
 
   for (const ingress of FAMILIES) for (const egress of FAMILIES) for (const stream of STREAM_MODES) {
-    it(`T0-2/T0-3 ${ingress} client -> ${egress} upstream (${stream ? "stream" : "json"}): 200, stripped per table, visible text kept`, async () => {
+    it(`T0-2/T0-3 ${ingress} client -> ${egress} upstream (${stream ? "stream" : "json"}): 200, carriers removed, visible text and readable reasoning kept`, async () => {
       const withEnvelopes = await h.send(ingress, egress, echo(ingress, ENVELOPE), { stream });
-      const control = await h.send(ingress, egress, stripped(ingress), { stream });
+      const control = await h.send(ingress, egress, degraded(ingress), { stream });
       expectOk(withEnvelopes);
       expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(control));
       const sent = withEnvelopes.upstream.map((u) => u.raw).join("\n");
@@ -266,7 +276,7 @@ describe("system: real app -> captured upstream request", () => {
       for (const target of [ingress, egress]) {
         const withEnvelopes = await h.send(ingress, target, echo(ingress, e));
         expectOk(withEnvelopes);
-        expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(await h.send(ingress, target, stripped(ingress))));
+        expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(await h.send(ingress, target, degraded(ingress))));
       }
     });
   }
@@ -278,27 +288,44 @@ describe("system: real app -> captured upstream request", () => {
       for (const b of Array.isArray(m.content) ? m.content : []) if (b.type === "thinking") expect(b).toHaveProperty("signature");
     }
   };
-  it("regression case 5 at the wire: anthropic client echoing readable thinking with an envelope signature -> anthropic upstream", async () => {
-    const body = { max_tokens: TEXT.MAX_TOKENS, thinking: { type: "enabled", budget_tokens: TEXT.THINKING_BUDGET }, messages: [
-      { role: "user", content: TEXT.QUESTION },
-      { role: "assistant", content: [{ type: "thinking", thinking: TEXT.THOUGHT, signature: ENVELOPES.block }, { type: "text", text: TEXT.ANSWER }] },
-      { role: "user", content: TEXT.FOLLOW_UP },
-    ] };
-    const s = await h.send("anthropic", "anthropic", body);
+  // Case 5 (real Anthropic rejects unsigned thinking) is decided by D1 in the
+  // rewrite (ARCH 4.3, 4.4): a provider whose policy is "drop" (the preset of
+  // api.anthropic.com) never receives unsigned thinking; a "carry" provider
+  // (every other host, here the loopback mock) receives the readable thinking
+  // unsigned, never the unverifiable envelope.
+  const case5 = { max_tokens: TEXT.MAX_TOKENS, thinking: { type: "enabled", budget_tokens: TEXT.THINKING_BUDGET }, messages: [
+    { role: "user", content: TEXT.QUESTION },
+    { role: "assistant", content: [{ type: "thinking", thinking: TEXT.THOUGHT, signature: ENVELOPES.block }, { type: "text", text: TEXT.ANSWER }] },
+    { role: "user", content: TEXT.FOLLOW_UP },
+  ] };
+  const responsesCase5 = { input: [
+    { role: "user", content: TEXT.QUESTION },
+    { type: "reasoning", id: "rs_x", summary: [{ type: "summary_text", text: TEXT.THOUGHT }], encrypted_content: ENVELOPE },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: TEXT.ANSWER }] },
+    { role: "user", content: TEXT.FOLLOW_UP },
+  ] };
+  const carriedThinking = (s: Sent) => (s.upstream[0].body.messages as Array<{ role: string; content: unknown }>)
+    .filter((m) => m.role === "assistant").flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === "thinking");
+  it("regression case 5 at the wire: anthropic client echoing readable thinking with an envelope signature -> anthropic upstream with policy drop", async () => {
+    const s = await h.sendTo("anthropic", HARNESS.DROP.SERVICE, case5);
     expectOk(s);
     expectValidAnthropicUpstream(s);
     expect(s.upstream[0].raw).not.toContain(TEXT.THOUGHT);
     expect(s.upstream[0].raw).toContain(TEXT.ANSWER);
   });
-  it("regression: responses client echoing a readable reasoning item with an envelope -> anthropic upstream sends no unsigned thinking", async () => {
-    const s = await h.send("openai_responses", "anthropic", { input: [
-      { role: "user", content: TEXT.QUESTION },
-      { type: "reasoning", id: "rs_x", summary: [{ type: "summary_text", text: TEXT.THOUGHT }], encrypted_content: ENVELOPE },
-      { type: "message", role: "assistant", content: [{ type: "output_text", text: TEXT.ANSWER }] },
-      { role: "user", content: TEXT.FOLLOW_UP },
-    ] });
+  it("regression: responses client echoing a readable reasoning item with an envelope -> anthropic upstream with policy drop sends no unsigned thinking", async () => {
+    const s = await h.sendTo("openai_responses", HARNESS.DROP.SERVICE, responsesCase5);
     expectOk(s);
     expectValidAnthropicUpstream(s);
+    expect(s.upstream[0].raw).not.toContain(TEXT.THOUGHT);
+  });
+  it("case 5 on a carry provider: the readable thinking arrives unsigned, never with the envelope (O4)", async () => {
+    for (const [ingress, body] of [["anthropic", case5], ["openai_responses", responsesCase5]] as const) {
+      const s = await h.send(ingress, "anthropic", body);
+      expectOk(s);
+      expect(carriedThinking(s)).toEqual([{ type: "thinking", thinking: TEXT.THOUGHT }]);
+      expect(s.upstream[0].raw).toContain(TEXT.ANSWER);
+    }
   });
 
   it("T0-7 at the wire: anthropic -> anthropic upstream carries the paired short ids", async () => {
@@ -320,7 +347,7 @@ describe("system: real app -> captured upstream request", () => {
     const continuation = (b: Body) => [...inputOf(b).filter((i) => !CALL_ITEMS.has((i as { type?: string }).type ?? "")), { role: "user", content: TEXT.FOLLOW_UP }];
 
     for (const egress of FAMILIES) {
-      it(`previous_response_id continuation with echoed envelopes -> ${egress}: 200, no leak, same upstream as the stripped echo`, async () => {
+      it(`previous_response_id continuation with echoed envelopes -> ${egress}: 200, no leak, same upstream as the degraded echo`, async () => {
         const run = async (input: unknown[]) => {
           const first = await h.send("openai_responses", egress, { input: TEXT.QUESTION });
           expect(first.status, first.payload).toBe(200);
@@ -328,7 +355,7 @@ describe("system: real app -> captured upstream request", () => {
         };
         const withEnvelopes = await run(continuation(echo("openai_responses", ENVELOPE)));
         expectOk(withEnvelopes);
-        expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(await run(continuation(stripped("openai_responses")))));
+        expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(await run(continuation(degraded("openai_responses")))));
       });
 
       it(`conversation items echoing envelopes, replayed on a later turn -> ${egress}: 200, no leak`, async () => {
@@ -342,7 +369,7 @@ describe("system: real app -> captured upstream request", () => {
         };
         const withEnvelopes = await run(inputOf(echo("openai_responses", ENVELOPE)));
         expectOk(withEnvelopes);
-        expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(await run(inputOf(stripped("openai_responses")))));
+        expect(upstreamOf(withEnvelopes)).toEqual(upstreamOf(await run(inputOf(degraded("openai_responses")))));
       });
     }
   });

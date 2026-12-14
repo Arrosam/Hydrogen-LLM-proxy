@@ -22,6 +22,9 @@ import { DELIVERIES, hydrogenSyntax, leaks, legacyReasoning, legacyRedacted, NAT
 import { cardIt } from "./fixtures/rewrite/pending";
 import { TURNS, UPSTREAMS } from "./fixtures/rewrite/upstreams";
 import { pathCards, pathLabel, resultsFor, runPath, type PathRun, type PathSpec } from "./fixtures/clientReplay/paths";
+import { isDeepStrictEqual } from "node:util";
+import { SYSTEM, SystemReplay, type HttpTurn } from "./fixtures/clientReplay/system";
+import { openCarriers } from "./fixtures/generation";
 
 /** Delivery of turns one and two: each mode appears on both turns (ARCH §12.2). */
 const DELIVERY_PAIRS: ReadonlyArray<readonly [Delivery, Delivery]> = [["json", "json"], ["relay", "fabricate"], ["fabricate", "relay"]];
@@ -336,11 +339,99 @@ describe("T8 SDK loss modes: stripped values degrade safely and recover with the
   }
 });
 
-describe("T8 pending system-level and stateful cases", () => {
-  cardIt(["C9"], "the same matrix through the HTTP routes: captured upstream bodies equal the library-level ones", () => { throw new Error("requires C9 wiring"); });
-  cardIt(["C9"], "fallback X fails -> Y succeeds and Y fails -> X succeeds: new records name only the winning attempt (AC 14)", () => { throw new Error("requires C9 wiring"); });
-  cardIt(["C7", "C12"], "stored Responses continuation without echoed values restores the same blocks once; export to M/C/G and return to R without double insertion", () => { throw new Error("requires C12"); });
-  cardIt(["C9"], "client-facing response ids are local ids, never the upstream response id", () => { throw new Error("requires C9"); });
+/** Data class of the system-level cases. */
+const SYSTEM_CASES = Object.freeze({ TIMEOUT_MS: 180_000, STREAM_MODES: Object.freeze([false, true]) });
+
+/** Every raw provider-private value of the scripted upstreams (never on a client
+ * wire). The upstream response id has its own case below. */
+const RAW_VALUES: readonly string[] = Object.values(RAW).filter(value => value !== RAW.RESPONSE_ID);
+
+/** Run `body` against a fresh real app and always shut it down. */
+async function withSystem(body: (h: SystemReplay) => Promise<void>): Promise<void> {
+  const h = await SystemReplay.start();
+  try { await body(h); } finally { await h.close(); }
+}
+
+/** The native generations of the request an upstream received last in a turn. */
+const upstreamGenerations = (upstream: Family, turn: HttpTurn) => UPSTREAMS[upstream].generations(turn.upstream.at(-1)!.body);
+
+describe("T8 system-level and stateful cases (real app, local fake upstreams)", () => {
+  cardIt(["C7", "C8", "C9"], "the same matrix through the HTTP routes: captured upstream bodies equal the library-level ones", () => withSystem(async h => {
+    const library = new ReplayHarness();
+    const mismatches: string[] = [];
+    for (const upstream of FAMILIES) for (const first of FAMILIES) for (const second of FAMILIES) {
+      const label = `${upstream} ${pathLabel({ first, second })}`;
+      const turns = await h.path(upstream, first, second);
+      if (turns.length < 3 || turns.some(t => t.status !== 200)) { mismatches.push(`${label}: HTTP ${turns.map(t => t.status).join("/")}`); continue; }
+      const wire = UPSTREAMS[upstream];
+      const http = [upstreamGenerations(upstream, turns[1]!), upstreamGenerations(upstream, turns[2]!)];
+      const lib = await runPath(library, { upstream, first, second, delivery: ["json", "json"] });
+      const oracle = [[wire.expected(TURNS.FIRST)], [wire.expected(TURNS.FIRST), wire.expected(TURNS.SECOND)]];
+      if (!isDeepStrictEqual(http, [wire.generations(lib.turns[1].body), wire.generations(lib.turns[2].body)])) mismatches.push(`${label}: differs from library`);
+      if (!isDeepStrictEqual(http, oracle)) mismatches.push(`${label}: native blocks not restored`);
+      for (const t of turns) if (leaks(t.payload, RAW_VALUES).length) mismatches.push(`${label}: raw value on the client wire`);
+    }
+    expect(mismatches).toEqual([]);
+  }), SYSTEM_CASES.TIMEOUT_MS);
+
+  cardIt(["C9"], "fallback X fails -> Y succeeds and Y fails -> X succeeds: new records name only the winning attempt (AC 14)", () => withSystem(async h => {
+    const [x, y] = [SYSTEM.FALLBACK.X, SYSTEM.FALLBACK.Y];
+    const producersOf = (t: HttpTurn) => [...new Set(openCarriers(h.keyring, h.token, CLIENTS.anthropic.view(t.received.body).carriers)
+      .map(record => "producer" in record ? record.producer.provider : record.type))];
+    const user: HistoryItem = { kind: "user", text: TEXT.PROMPT };
+    h.failing.add(x);
+    const t1 = await h.send("anthropic", SystemReplay.fallbackService("XY"), CLIENTS.anthropic.request([user]));
+    expect(t1.status, t1.payload).toBe(200);
+    expect(t1.upstream.map(u => u.tag)).toEqual([x, y]);
+    expect(producersOf(t1)).toEqual([h.producerKeys.get(y)]);
+    h.failing.clear();
+    h.failing.add(y);
+    const t2 = await h.send("anthropic", SystemReplay.fallbackService("YX"), CLIENTS.anthropic.request([user, { kind: "assistant", received: t1.received }, resultsFor(t1.received)]));
+    expect(t2.status, t2.payload).toBe(200);
+    expect(t2.upstream.map(u => u.tag)).toEqual([y, x]);
+    expect(producersOf(t2)).toEqual([h.producerKeys.get(x)]);
+    // Each attempt is projected from the original history (ARCH 4.1 step 3):
+    // the owner Y gets its native blocks back on its (failed) attempt; X, a
+    // different producer, never receives Y's private bytes.
+    expect(UPSTREAMS.anthropic.generations(t2.upstream[0]!.body)).toEqual([UPSTREAMS.anthropic.expected(TURNS.FIRST)]);
+    expect(leaks(JSON.stringify(t2.upstream[1]!.body), RAW_VALUES)).toEqual([]);
+  }), SYSTEM_CASES.TIMEOUT_MS);
+
+  cardIt(["C7", "C12"], "stored Responses continuation without echoed values restores the same blocks once; export to M/C/G and return to R without double insertion", () => withSystem(async h => {
+    const upstream: Family = "anthropic";
+    const service = SystemReplay.serviceOf(upstream);
+    const R = CLIENTS.openai_responses;
+    const user: HistoryItem = { kind: "user", text: TEXT.PROMPT };
+    const g1 = UPSTREAMS[upstream].expected(TURNS.FIRST), g2 = UPSTREAMS[upstream].expected(TURNS.SECOND);
+    const t1 = await h.send("openai_responses", service, { ...R.request([user]), store: true });
+    expect(t1.status, t1.payload).toBe(200);
+    const results = resultsFor(t1.received);
+    const t2 = await h.send("openai_responses", service, { ...R.request([results]), store: true, previous_response_id: t1.received.body.id });
+    expect(t2.status, t2.payload).toBe(200);
+    expect(upstreamGenerations(upstream, t2)).toEqual([g1]);
+    for (const client of ["anthropic", "openai_completion", "google_generative_ai"] as const) {
+      const history: HistoryItem[] = [user, { kind: "assistant", received: t1.received }, results, { kind: "assistant", received: t2.received }, { kind: "user", text: TEXT.FOLLOW_UP }];
+      const exported = await h.send(client, service, CLIENTS[client].request(history));
+      expect(exported.status, exported.payload).toBe(200);
+      expect(upstreamGenerations(upstream, exported), `exported to ${client}`).toEqual([g1, g2]);
+    }
+    const back = await h.send("openai_responses", service, { ...R.request([{ kind: "assistant", received: t2.received }, { kind: "user", text: TEXT.FOLLOW_UP }]),
+      store: true, previous_response_id: t2.received.body.id });
+    expect(back.status, back.payload).toBe(200);
+    expect(upstreamGenerations(upstream, back), "returned to R with g2 echoed").toEqual([g1, g2]);
+  }), SYSTEM_CASES.TIMEOUT_MS);
+
+  cardIt(["C7", "C8", "C9"], "client-facing response ids are local ids, never the upstream response id", () => withSystem(async h => {
+    const user: HistoryItem = { kind: "user", text: TEXT.PROMPT };
+    const offenders: string[] = [];
+    for (const upstream of FAMILIES) for (const client of FAMILIES) for (const stream of SYSTEM_CASES.STREAM_MODES) {
+      const t = await h.send(client, SystemReplay.serviceOf(upstream), CLIENTS[client].request([user]), stream);
+      const label = `${client} <- ${upstream} stream=${stream}`;
+      if (t.status !== 200) offenders.push(`${label}: HTTP ${t.status}`);
+      else if (t.payload.includes(RAW.RESPONSE_ID)) offenders.push(`${label}: upstream response id on the client wire`);
+    }
+    expect(offenders).toEqual([]);
+  }), SYSTEM_CASES.TIMEOUT_MS);
 });
 
 export { DELIVERIES };

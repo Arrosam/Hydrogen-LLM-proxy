@@ -11,6 +11,13 @@ import {
   GA, browserCall, browserState, browserToolset, citations, clientTool, message, nativeCall, nativeFrames,
   nativeResults, outputConfig, request, searchResult, signedTurn, source, sse, textDocument, usage, type Wire,
 } from "./fixtures/anthropicGa";
+import { expectSealedAnthropicContent } from "./fixtures/generation";
+
+/** Provider-private bytes of the fixtures that may never reach a client or, when
+ * echoed raw by a client, an upstream (ARCH 0.2 "Raw client signatures", 6.6). */
+const PRIVATE = Object.freeze({ CITATION_INDEX: "opaque-index+/=", REDACTED: "opaque-redacted+/=", SECOND_SIGNATURE: "second-opaque-signature" });
+/** A citation as a client sees it: the private `encrypted_index` travels only sealed (ARCH 2.4, 6.6). */
+const publicCitation = ({ encrypted_index: _private, ...rest }: Wire): Wire => rest;
 
 let app: FastifyInstance;
 let upstream: FastifyInstance;
@@ -240,7 +247,7 @@ describe("Decision Table UC1/UC2: independent ingress and configured egress vers
       expect(seen[0].body.messages).toEqual(messages);
       expect(seen[0].body).not.toHaveProperty("anthropicVersion");
       const body = stream ? await parsedStream(response.payload) : response.json();
-      expect(body.content).toEqual(replyMessage.content);
+      expectSealedAnthropicContent(body.content, replyMessage.content);
     });
   }
 
@@ -341,7 +348,8 @@ describe("State Transition UC3–UC9: full public transport fidelity", () => {
       const response = await post({ stream: mode !== "json" }, {}, mode === "reliable" ? SERVICES.reliable : SERVICES.native);
       expect(response.statusCode).toBe(200);
       const body = mode === "json" ? response.json() : await parsedStream(response.payload);
-      expect(body.content).toEqual(content);
+      expectSealedAnthropicContent(body.content, content.map(block => block.citations ? { ...block, citations: block.citations.map(publicCitation) } : block));
+      expect(response.payload).not.toContain(PRIVATE.CITATION_INDEX);
       for (const key of ["diagnostics", "container", "stop_reason", "stop_sequence", "stop_details", "usage"]) expect(body[key]).toEqual(replyMessage[key]);
     });
   }
@@ -356,7 +364,13 @@ describe("State Transition UC3–UC9: full public transport fidelity", () => {
     const response = await post({ system: "Top-level stable instruction", messages, tools: [{ ...clientTool, strict: true, input_examples: [{ query: "green" }], eager_input_streaming: false }], thinking: { type: "between_tools" } });
     expect(response.statusCode).toBe(200);
     expect(seen).toHaveLength(1);
-    expect(seen[0].body.messages).toEqual(messages);
+    // Raw client signatures have unknown origin: never forwarded; the readable
+    // thinking is carried unsigned and, foreign to the target, moved first; the
+    // signed-empty and redacted blocks have no readable text and disappear.
+    const carried = { type: "thinking", thinking: "Synthetic summary." };
+    const visible = signedTurn.filter(block => block.type !== "thinking" && block.type !== "redacted_thinking");
+    expect(seen[0].body.messages).toEqual(messages.map(m => m.role === "assistant" ? { ...m, content: [carried, ...visible] } : m));
+    for (const value of [GA.signature, PRIVATE.REDACTED, PRIVATE.SECOND_SIGNATURE]) expect(JSON.stringify(seen[0].body)).not.toContain(value);
     expect(seen[0].body.system).toBe("Top-level stable instruction");
     expect(seen[0].body.thinking).toEqual({ type: "between_tools" });
     expect(seen[0].body.tools).toEqual([{ ...clientTool, strict: true, input_examples: [{ query: "green" }], eager_input_streaming: false }]);
@@ -393,7 +407,7 @@ describe("BVA/Decision Table R6–R10 UC8: prewarming without weakening blank-an
     const response = await post({ max_tokens: 1 });
     expect(response.statusCode).toBe(200);
     expect(seen[0].body.max_tokens).toBe(1);
-    expect(response.json().content).toEqual(replyMessage.content);
+    expectSealedAnthropicContent(response.json().content, replyMessage.content);
   });
   it.each([
     { stream: true }, { thinking: { type: "enabled", budget_tokens: 1024 } },

@@ -12,6 +12,7 @@ import { sendBuffered } from "../src/core/upstream/roundtrip";
 import { readBoundedBody } from "../src/core/upstream/body";
 import { ThinkingPolicy } from "../src/core/ir/thinking";
 import { historyItems, historyMessages, publicHistoryItem } from "../src/persistence/conversationHistory";
+import { legacyAsText } from "./fixtures/generation";
 import { openDatabase } from "../src/db";
 import { TokenRepo } from "../src/persistence/tokenRepo";
 import { UserRepo } from "../src/persistence/userRepo";
@@ -53,15 +54,28 @@ describe("review critical/high regressions", () => {
     expect(result.incomplete).toBe(true); expect(result.error).toContain("finish_reason:error");
   });
   it("preserves canonical signed/redacted Anthropic conversation history", () => {
+    // A client-echoed raw signature has unknown origin (ARCH 0.2): stored history
+    // keeps its readable thinking as text and drops the redacted block (9.1, D3).
     const messages = parseRequest("anthropic", { model: "m", messages: [{ role: "assistant", content: [
       { type: "thinking", thinking: "thought", signature: "sig" }, { type: "redacted_thinking", data: "opaque" },
       { type: "tool_use", id: "c", name: "lookup", input: { q: 1 } },
     ] }] }).messages;
     const items = historyItems(messages);
-    expect(historyMessages(items)).toEqual(messages);
+    expect(historyMessages(items)).toEqual(legacyAsText(messages));
     expect(JSON.stringify(items.map(publicHistoryItem))).not.toContain("__hydrogenCanonicalMessages");
     const wire = buildRequest("anthropic", { requestedService: "m", messages: historyMessages(items), params: {}, stream: false }).render({ upstreamModel: "m" });
-    expect(JSON.stringify(wire)).toContain('"signature":"sig"'); expect(JSON.stringify(wire)).toContain('"data":"opaque"');
+    expect(JSON.stringify(wire)).not.toContain('"sig"'); expect(JSON.stringify(wire)).not.toContain('"opaque"');
+    // A generation with v2 proof (a stamped binding) is preserved exactly,
+    // signature and redacted data included (ARCH 9.1 "New writes").
+    const source = { protocol: "anthropic" as const, provider: "p1_review", model: "m" };
+    const turn = "0123456789abcdef0123456789abcdef";
+    const bound = [{ role: "assistant" as const, content: [
+      { type: "reasoning" as const, text: "thought", binding: { source, turn, ordinal: 0, replay: { kind: "anthropic_signature" as const, signature: "sig" } } },
+      { type: "reasoning" as const, text: "", binding: { source, turn, ordinal: 1, replay: { kind: "anthropic_redacted" as const, data: "opaque" } } },
+    ] }];
+    const boundItems = historyItems(bound);
+    expect(historyMessages(boundItems)).toEqual(bound);
+    expect(JSON.stringify(boundItems.map(publicHistoryItem))).not.toMatch(/"sig"|"opaque"|p1_review/);
   });
   it("retains initial Anthropic tool input when no JSON deltas arrive", async () => {
     const frames = [frame({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "c", name: "f", input: { q: "hello" } } }), frame({ type: "content_block_stop", index: 0 }), frame({ type: "message_stop" })];
