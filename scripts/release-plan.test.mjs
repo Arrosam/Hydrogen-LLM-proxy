@@ -8,10 +8,12 @@ import { spawnSync } from "node:child_process";
 import { releasePlan } from "./release-plan.mjs";
 
 const sha = "47397d97c209af695b7fc01ed376f2ddeaeda06b";
+// A preview version yields only the preview plan. A final version is stable only by
+// explicit dispatch (owner designation); a push of its tag still yields the preview plan.
 test("package and lock versions produce an isolated preview plan", () => {
   const read = name => JSON.parse(readFileSync(new URL(`../${name}`, import.meta.url), "utf8"));
   const version = read("package.json").version;
-  assert.match(version, /^\d+\.\d+\.\d+-preview\.\d+$/);
+  assert.match(version, /^\d+\.\d+\.\d+(-preview\.\d+)?$/);
   const lock = read("package-lock.json");
   assert.equal(lock.version, version);
   for (const workspace of ["", "server", "web"]) {
@@ -24,6 +26,12 @@ test("package and lock versions produce an isolated preview plan", () => {
   assert.equal(plan.latest, false);
   assert.deepEqual(plan.imageTags, ["preview", `preview-v${version}`, `preview-sha-${sha.slice(0, 12)}`]);
   assert.deepEqual(plan.githubReleaseArgs, ["release", "create", `v${version}`, "--verify-tag", "--prerelease", "--latest=false"]);
+  if (version.includes("-preview.")) return;
+  const stable = releasePlan({ eventName: "workflow_dispatch", ref: `refs/tags/v${version}`, sha, channel: "stable" });
+  assert.equal(stable.prerelease, false);
+  assert.equal(stable.latest, true);
+  assert.deepEqual(stable.imageTags, [`v${version}`, "stable", "latest", `stable-sha-${sha.slice(0, 12)}`]);
+  assert.deepEqual(stable.githubReleaseArgs, ["release", "create", `v${version}`, "--verify-tag", "--latest"]);
 });
 for (const ref of ["refs/heads/main", "refs/tags/v2.2.4", "refs/tags/v2.2.4-preview.1"]) {
   test(`default preview isolates ${ref}`, () => {
